@@ -1,0 +1,6 @@
+{
+  "name": "Minaz Builder",
+  "description": "On-device Android APK build automation, project scanner, toolchain manager, and AI error analyzer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
