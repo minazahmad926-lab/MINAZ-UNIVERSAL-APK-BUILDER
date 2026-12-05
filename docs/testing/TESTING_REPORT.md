@@ -20,16 +20,19 @@
 13. **`signing manager creates valid pkcs12 keystore and inspects certificate`**: Verifies RSA 2048 keypair + RFC 5280 ASN.1 DER self-signed X.509 certificate + PKCS12 storage and reload inspection.
 14. **`project importer creates real android gradle project and scanner detects it`**: Verifies `ProjectImporter.createNewAndroidGradleProject` and `ProjectScanner` integration.
 15. **`safe patch manager applies patch creates backup rolls back and blocks traversal`**: Verifies `.bak` backup creation, atomic apply, rollback restoration, and `../` traversal rejection.
+16. **`toolchain manager resolves missing project tools and deletes installed toolchains cleanly`**: Verifies `ToolchainManager.resolveDownloadableToolsForRequirements` maps scanned project requirements to missing manifest tools and `removeInstalledToolchain` deletes extracted files, `.part` cache, and Room entries.
 
 ### Robolectric Compose UI Tests (`MinazComposeUiTest.kt`)
-16. **`dashboard renders hero banner and opens new project dialog`**: Verifies Dashboard rendering and New Project dialog creation callback.
-17. **`projects screen displays scan report and closes read-only file preview dialog`**: Verifies Project Scanner report rendering and read-only file preview modal dismissal.
-18. **`build console export logs button invokes callback`**: Verifies Live Build Console `Export Logs` button triggers SAF export.
-19. **`apk library build again button invokes callback`**: Verifies APK Library `Build Again` action button triggers navigation callback.
-20. **`settings screen clear cache button invokes callback`**: Verifies Settings `Clear Download & Import Cache` action button triggers cleanup.
+17. **`dashboard renders hero banner and opens new project dialog`**: Verifies Dashboard rendering and New Project dialog creation callback.
+18. **`projects screen displays scan report and closes read-only file preview dialog`**: Verifies Project Scanner report rendering and read-only file preview modal dismissal.
+19. **`build console export logs button invokes callback`**: Verifies Live Build Console `Export Logs` button triggers SAF export.
+20. **`apk library build again button invokes callback`**: Verifies APK Library `Build Again` action button triggers navigation callback.
+21. **`settings screen clear cache button invokes callback`**: Verifies Settings `Clear Download & Import Cache` action button triggers cleanup.
+22. **`requirements screen approves batch download of all missing tools`**: Verifies `Approve & Download All Missing` card + Batch Approval confirmation dialog invokes `onApproveBatchDownload` with all missing tools.
+23. **`toolchains tab allows deleting any installed tool with confirmation`**: Verifies deleting an installed toolchain from Catalog/Inventory triggers confirmation and `onRemoveToolchain`.
 
 ### Template Baseline (`ExampleUnitTest.kt`)
-21. **`addition_isCorrect`**: Baseline JUnit sanity check.
+24. **`addition_isCorrect`**: Baseline JUnit sanity check.
 
 ## Hardware / External Environment Limitations
 - Physical ARM64 Android device runtime tests (real SELinux W^X behavior, APK installer prompt, and live network calls to Firebase AI Logic / Gradle distribution servers) were not executed in this headless container environment.

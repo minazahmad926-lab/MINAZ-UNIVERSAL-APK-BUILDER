@@ -8,17 +8,23 @@ import androidx.compose.ui.test.performClick
 import com.example.ai.AiAnalysisUiState
 import com.example.core.database.BuildLogEntity
 import com.example.core.database.ProjectEntity
+import com.example.core.database.ToolchainEntity
 import com.example.core.domain.BuildPlan
+import com.example.core.domain.BuildRequirementsReport
 import com.example.core.domain.BuildState
 import com.example.core.domain.BuildSystem
 import com.example.core.domain.ProjectScanReport
 import com.example.core.domain.ProjectType
+import com.example.core.domain.RequirementItem
+import com.example.core.domain.RequirementStatus
+import com.example.core.domain.ToolchainManifestItem
 import com.example.core.security.ScriptSecurityReport
 import com.example.engine.LiveBuildStatus
 import com.example.ui.artifacts.ApkLibraryAndSigningScreen
 import com.example.ui.build.BuildConsoleScreen
 import com.example.ui.dashboard.DashboardScreen
 import com.example.ui.projects.ProjectsScreen
+import com.example.ui.requirements.RequirementsAndDownloadsScreen
 import com.example.ui.settings.SettingsAndHistoryScreen
 import com.example.ui.theme.MinazTheme
 import org.junit.Assert.assertEquals
@@ -240,5 +246,157 @@ class MinazComposeUiTest {
         composeTestRule.onNodeWithTag("clear_cache_button").performClick()
         composeTestRule.waitForIdle()
         assertTrue(clearedCache)
+    }
+
+    @Test
+    fun `requirements screen approves batch download of all missing tools`() {
+        val missing = listOf(
+            ToolchainManifestItem(
+                id = "gradle-8.11.1",
+                componentName = "Gradle Distribution",
+                version = "8.11.1",
+                componentType = "GRADLE",
+                architecture = "noarch (JVM)",
+                downloadUrl = "https://services.gradle.org/distributions/gradle-8.11.1-bin.zip",
+                expectedSha256 = "",
+                estimatedSizeBytes = 136_000_000L,
+                requiredStorageMb = 280,
+                license = "Apache-2.0",
+                compatibilityNotes = "Supports AGP 8.7",
+                isBionicCompatibleOnStockAndroid = true
+            ),
+            ToolchainManifestItem(
+                id = "cmdline-tools-latest",
+                componentName = "Android SDK Command-line Tools",
+                version = "13114758",
+                componentType = "CMDLINE_TOOLS",
+                architecture = "linux-noarch-jvm",
+                downloadUrl = "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip",
+                expectedSha256 = "",
+                estimatedSizeBytes = 152_000_000L,
+                requiredStorageMb = 320,
+                license = "Android SDK",
+                compatibilityNotes = "Provides sdkmanager",
+                isBionicCompatibleOnStockAndroid = true
+            )
+        )
+        val reqs = BuildRequirementsReport(
+            projectId = "p-1",
+            projectName = "DemoApp",
+            projectType = ProjectType.ANDROID_GRADLE,
+            projectRoot = "/tmp/demo",
+            buildSystem = BuildSystem.GRADLE,
+            items = listOf(
+                RequirementItem(
+                    componentName = "Gradle Distribution",
+                    requiredVersion = "8.11.1",
+                    installedVersion = null,
+                    status = RequirementStatus.MISSING,
+                    isMandatory = true,
+                    estimatedDownloadMb = 130,
+                    estimatedStorageMb = 260,
+                    architecture = "noarch",
+                    source = "services.gradle.org",
+                    license = "Apache-2.0",
+                    notes = "Required"
+                )
+            ),
+            totalEstimatedDownloadMb = 288,
+            totalEstimatedStorageMb = 600,
+            compatibilityWarnings = emptyList(),
+            buildRisks = emptyList(),
+            signingRequirements = "Debug",
+            supportedVariants = listOf("Debug")
+        )
+        var approvedBatch: List<ToolchainManifestItem> = emptyList()
+
+        composeTestRule.setContent {
+            MinazTheme(darkTheme = true) {
+                RequirementsAndDownloadsScreen(
+                    requirements = reqs,
+                    capabilities = null,
+                    manifestItems = missing,
+                    installedToolchains = emptyList(),
+                    downloads = emptyList(),
+                    activeProgress = emptyMap(),
+                    missingDownloadableTools = missing,
+                    onApproveDownload = {},
+                    onApproveBatchDownload = { approvedBatch = it },
+                    onCancelDownload = {},
+                    onRemoveToolchain = {},
+                    onRefreshProbe = {}
+                )
+            }
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("download_all_missing_button").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Approve All Missing Tools (2)").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("confirm_batch_download_button").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(2, approvedBatch.size)
+    }
+
+    @Test
+    fun `toolchains tab allows deleting any installed tool with confirmation`() {
+        val manifest = listOf(
+            ToolchainManifestItem(
+                id = "gradle-8.11.1",
+                componentName = "Gradle Distribution",
+                version = "8.11.1",
+                componentType = "GRADLE",
+                architecture = "noarch (JVM)",
+                downloadUrl = "https://services.gradle.org/distributions/gradle-8.11.1-bin.zip",
+                expectedSha256 = "",
+                estimatedSizeBytes = 136_000_000L,
+                requiredStorageMb = 280,
+                license = "Apache-2.0",
+                compatibilityNotes = "Supports AGP 8.7",
+                isBionicCompatibleOnStockAndroid = true
+            )
+        )
+        val installed = ToolchainEntity(
+            toolchainId = "gradle-8.11.1",
+            componentName = "Gradle Distribution",
+            componentVersion = "8.11.1",
+            componentType = "GRADLE",
+            architecture = "noarch (JVM)",
+            installationPath = "/tmp/toolchains/gradle/8.11.1",
+            sourceUrl = "https://services.gradle.org/distributions/gradle-8.11.1-bin.zip",
+            checksum = "abc",
+            verificationStatus = "VERIFIED_SHA256",
+            installationStatus = "INSTALLED",
+            installedAt = 100L
+        )
+        var deletedToolchain: ToolchainEntity? = null
+
+        composeTestRule.setContent {
+            MinazTheme(darkTheme = true) {
+                RequirementsAndDownloadsScreen(
+                    requirements = null,
+                    capabilities = null,
+                    manifestItems = manifest,
+                    installedToolchains = listOf(installed),
+                    downloads = emptyList(),
+                    activeProgress = emptyMap(),
+                    missingDownloadableTools = emptyList(),
+                    onApproveDownload = {},
+                    onCancelDownload = {},
+                    onRemoveToolchain = { deletedToolchain = it },
+                    onRefreshProbe = {}
+                )
+            }
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("tab_toolchains").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("delete_catalog_gradle-8.11.1").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Delete Downloaded Toolchain?").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("confirm_delete_toolchain_button").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals("gradle-8.11.1", deletedToolchain?.toolchainId)
     }
 }

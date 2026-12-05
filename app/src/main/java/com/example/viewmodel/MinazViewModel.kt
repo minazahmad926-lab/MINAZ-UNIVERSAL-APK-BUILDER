@@ -134,6 +134,9 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedFilePreview = MutableStateFlow<Pair<String, String>?>(null)
     val selectedFilePreview: StateFlow<Pair<String, String>?> = _selectedFilePreview.asStateFlow()
 
+    private val _missingDownloadableTools = MutableStateFlow<List<ToolchainManifestItem>>(emptyList())
+    val missingDownloadableTools: StateFlow<List<ToolchainManifestItem>> = _missingDownloadableTools.asStateFlow()
+
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
@@ -286,6 +289,7 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
         val installed = repo.getAllToolchains()
         val reqs = container.requirementsAnalyzer.analyze(report, installed)
         _activeRequirements.value = reqs
+        _missingDownloadableTools.value = container.toolchainManager.resolveDownloadableToolsForRequirements(reqs, installed)
 
         val caps = container.environmentValidator.probeDeviceCapabilities(installed)
         _deviceCapabilities.value = caps
@@ -307,6 +311,9 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
                 _activeScanReport.value = null
                 _activeRequirements.value = null
                 _activeBuildPlan.value = null
+                _missingDownloadableTools.value = emptyList()
+                _projectFiles.value = emptyList()
+                _selectedFilePreview.value = null
             }
             emitMessage("Project removed from workspace.")
         }
@@ -337,13 +344,45 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
 
             result.onSuccess { entity ->
                 emitMessage("Installed ${entity.componentName} ${entity.componentVersion} (${entity.verificationStatus}).")
-                refreshDeviceCapabilities()
-                val projId = _selectedProjectId.value
-                if (projId != null) {
-                    repo.getProject(projId)?.let { scanProjectInternal(it) }
-                }
+                refreshAfterToolchainMutation()
             }.onFailure { err ->
                 emitMessage("Toolchain installation failed: ${err.message}")
+            }
+        }
+    }
+
+    fun downloadAllMissingToolchains(items: List<ToolchainManifestItem>) {
+        if (items.isEmpty()) return
+        viewModelScope.launch {
+            var installedCount = 0
+            var failedItem: Pair<ToolchainManifestItem, Throwable>? = null
+            BuildExecutionService.start(app, "Downloading Required Tools", "0/${items.size} toolchains")
+            try {
+                for ((index, item) in items.withIndex()) {
+                    BuildExecutionService.start(
+                        app,
+                        "Downloading Required Tools (${index + 1}/${items.size})",
+                        "${item.componentName} ${item.version}"
+                    )
+                    val result = container.toolchainManager.downloadAndInstall(item)
+                    if (result.isSuccess) {
+                        installedCount++
+                    } else {
+                        failedItem = item to (result.exceptionOrNull() ?: IllegalStateException("Download failed"))
+                        break
+                    }
+                }
+            } finally {
+                BuildExecutionService.stop(app)
+            }
+            refreshAfterToolchainMutation()
+            if (failedItem == null) {
+                emitMessage("Downloaded and verified all $installedCount required toolchain(s).")
+            } else {
+                val (item, err) = failedItem
+                emitMessage(
+                    "Installed $installedCount/${items.size} tool(s). Stopped at ${item.componentName}: ${err.message}"
+                )
             }
         }
     }
@@ -356,8 +395,33 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
     fun removeToolchain(tc: ToolchainEntity) {
         viewModelScope.launch {
             container.toolchainManager.removeInstalledToolchain(tc)
-            refreshDeviceCapabilities()
-            emitMessage("Removed ${tc.componentName} ${tc.componentVersion}.")
+            refreshAfterToolchainMutation()
+            emitMessage("Deleted ${tc.componentName} ${tc.componentVersion} and freed storage.")
+        }
+    }
+
+    fun removeAllToolchains() {
+        viewModelScope.launch {
+            val count = container.toolchainManager.removeAllInstalledToolchains()
+            refreshAfterToolchainMutation()
+            emitMessage("Deleted $count installed toolchain(s) and cleared download cache.")
+        }
+    }
+
+    fun getToolchainDiskSizeBytes(tc: ToolchainEntity): Long =
+        container.toolchainManager.getToolchainDiskSizeBytes(tc)
+
+    private suspend fun refreshAfterToolchainMutation() {
+        refreshDeviceCapabilities()
+        val projId = _selectedProjectId.value
+        if (projId != null) {
+            repo.getProject(projId)?.let { scanProjectInternal(it) }
+        } else {
+            val installed = repo.getAllToolchains()
+            _activeRequirements.value?.let { reqs ->
+                _missingDownloadableTools.value =
+                    container.toolchainManager.resolveDownloadableToolsForRequirements(reqs, installed)
+            }
         }
     }
 

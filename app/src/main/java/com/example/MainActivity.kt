@@ -144,6 +144,7 @@ fun MinazAppShell(vm: MinazViewModel) {
     val themeMode by vm.themeMode.collectAsStateWithLifecycle()
     val projectFiles by vm.projectFiles.collectAsStateWithLifecycle()
     val selectedFilePreview by vm.selectedFilePreview.collectAsStateWithLifecycle()
+    val missingDownloadableTools by vm.missingDownloadableTools.collectAsStateWithLifecycle()
 
     var pendingExportApkFile by remember { mutableStateOf<File?>(null) }
     var pendingKeystorePassword by remember { mutableStateOf("") }
@@ -323,6 +324,10 @@ fun MinazAppShell(vm: MinazViewModel) {
                                 scanReport = scanReport,
                                 projectFiles = projectFiles,
                                 selectedFilePreview = selectedFilePreview,
+                                missingToolsCount = missingDownloadableTools.size,
+                                missingDownloadMb = missingDownloadableTools.sumOf {
+                                    (it.estimatedSizeBytes / (1024 * 1024)).toInt()
+                                },
                                 onSelectProject = { vm.selectProject(it) },
                                 onRescanProject = { vm.scanProject(it) },
                                 onDeleteProject = { vm.deleteProject(it) },
@@ -341,10 +346,14 @@ fun MinazAppShell(vm: MinazViewModel) {
                                 installedToolchains = toolchains,
                                 downloads = downloads,
                                 activeProgress = activeProgress,
+                                missingDownloadableTools = missingDownloadableTools,
                                 onApproveDownload = { vm.downloadAndInstallToolchain(it) },
+                                onApproveBatchDownload = { vm.downloadAllMissingToolchains(it) },
                                 onCancelDownload = { vm.cancelDownload(it) },
                                 onRemoveToolchain = { vm.removeToolchain(it) },
-                                onRefreshProbe = { vm.refreshDeviceCapabilities() }
+                                onRemoveAllToolchains = { vm.removeAllToolchains() },
+                                onRefreshProbe = { vm.refreshDeviceCapabilities() },
+                                getToolchainDiskSizeBytes = { vm.getToolchainDiskSizeBytes(it) }
                             )
                         }
 

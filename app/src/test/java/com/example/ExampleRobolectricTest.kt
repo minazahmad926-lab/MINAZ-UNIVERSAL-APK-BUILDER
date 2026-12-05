@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.database.MinazDatabase
 import com.example.core.database.ProjectEntity
+import com.example.core.database.ToolchainEntity
 import com.example.core.domain.ProjectType
 import com.example.core.domain.RepairProposal
 import com.example.core.domain.RepairRisk
@@ -13,9 +14,12 @@ import com.example.feature.apkdelivery.SigningManager
 import com.example.feature.erroranalysis.SafePatchManager
 import com.example.feature.projectimport.ProjectImporter
 import com.example.feature.projectscan.ProjectScanner
+import com.example.feature.requirements.RequirementsAnalyzer
+import com.example.toolchain.ToolchainManager
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -150,5 +154,60 @@ class ExampleRobolectricTest {
         } finally {
             root.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `toolchain manager resolves missing project tools and deletes installed toolchains cleanly`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = MinazRepository(context)
+        val importer = ProjectImporter(context, repo)
+        val manager = ToolchainManager(context, repo)
+
+        val imported = importer.createNewAndroidGradleProject(
+            appName = "ToolTestApp",
+            packageName = "com.minaz.tooltest",
+            useCompose = true,
+            minSdk = 26
+        )
+        val scan = ProjectScanner().scanProject(
+            projectId = imported.project.projectId,
+            projectName = imported.project.projectName,
+            rootDir = File(imported.project.projectRoot)
+        )
+        val reqs = RequirementsAnalyzer().analyze(scan, emptyList())
+        val missingAll = manager.resolveDownloadableToolsForRequirements(reqs, emptyList())
+        val missingIds = missingAll.map { it.id }.toSet()
+        assertTrue(missingIds.contains("gradle-8.11.1"))
+        assertTrue(missingIds.contains("temurin-jdk-17-aarch64"))
+        assertTrue(missingIds.contains("cmdline-tools-latest"))
+
+        val fakeGradleDir = File(repo.toolchainsDir, "gradle/8.11.1").apply { mkdirs() }
+        File(fakeGradleDir, "bin.txt").writeText("gradle")
+        val partFile = File(File(context.filesDir, "download_cache").apply { mkdirs() }, "gradle-8.11.1.part")
+        partFile.writeText("partial")
+
+        val installedEntity = ToolchainEntity(
+            toolchainId = "gradle-8.11.1",
+            componentName = "Gradle Distribution",
+            componentVersion = "8.11.1",
+            componentType = "GRADLE",
+            architecture = "noarch (JVM)",
+            installationPath = fakeGradleDir.absolutePath,
+            sourceUrl = "https://services.gradle.org/distributions/gradle-8.11.1-bin.zip",
+            checksum = "abc",
+            verificationStatus = "VERIFIED_SHA256",
+            installationStatus = "INSTALLED",
+            installedAt = 100L
+        )
+        repo.upsertToolchain(installedEntity)
+
+        val missingAfterInstall = manager.resolveDownloadableToolsForRequirements(reqs, listOf(installedEntity))
+        assertFalse(missingAfterInstall.any { it.id == "gradle-8.11.1" })
+        assertTrue(manager.getToolchainDiskSizeBytes(installedEntity) > 0L)
+
+        manager.removeInstalledToolchain(installedEntity)
+        assertFalse(fakeGradleDir.exists())
+        assertFalse(partFile.exists())
+        assertFalse(repo.getAllToolchains().any { it.toolchainId == "gradle-8.11.1" })
     }
 }

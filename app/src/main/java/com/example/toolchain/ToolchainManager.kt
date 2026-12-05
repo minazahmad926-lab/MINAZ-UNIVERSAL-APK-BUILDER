@@ -3,6 +3,8 @@ package com.example.toolchain
 import android.content.Context
 import com.example.core.database.DownloadEntity
 import com.example.core.database.ToolchainEntity
+import com.example.core.domain.BuildRequirementsReport
+import com.example.core.domain.RequirementStatus
 import com.example.core.domain.ToolchainManifestItem
 import com.example.core.security.ZipSecurity
 import com.example.data.repository.MinazRepository
@@ -345,12 +347,70 @@ class ToolchainManager(
             }
         }
 
+    fun resolveDownloadableToolsForRequirements(
+        requirements: BuildRequirementsReport,
+        installedToolchains: List<ToolchainEntity>
+    ): List<ToolchainManifestItem> {
+        val manifestById = getVerifiedManifest().associateBy { it.id }
+        val installedIds = installedToolchains
+            .filter { it.installationStatus == "INSTALLED" && File(it.installationPath).exists() }
+            .map { it.toolchainId }
+            .toSet()
+
+        val neededIds = linkedSetOf<String>()
+        for (req in requirements.items) {
+            if (req.status != RequirementStatus.MISSING && req.status != RequirementStatus.INCOMPATIBLE) continue
+            val nameLower = req.componentName.lowercase()
+            when {
+                "jdk" in nameLower || "java development kit" in nameLower -> {
+                    val reqMajor = req.requiredVersion.substringBefore(".").toIntOrNull() ?: 17
+                    neededIds += if (reqMajor >= 21) "temurin-jdk-21-aarch64" else "temurin-jdk-17-aarch64"
+                }
+                "gradle distribution" in nameLower -> {
+                    val reqVer = req.requiredVersion
+                    val use813 = reqVer.startsWith("8.13") || reqVer.startsWith("9.") || req.status == RequirementStatus.INCOMPATIBLE
+                    neededIds += if (use813) "gradle-8.13" else "gradle-8.11.1"
+                }
+                "android sdk platform" in nameLower || "android sdk build-tools" in nameLower -> {
+                    neededIds += "cmdline-tools-latest"
+                }
+            }
+        }
+        return neededIds
+            .filter { it !in installedIds }
+            .mapNotNull { manifestById[it] }
+    }
+
+    fun getToolchainDiskSizeBytes(toolchain: ToolchainEntity): Long {
+        val dir = File(toolchain.installationPath)
+        if (!dir.exists()) return 0L
+        return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    }
+
     suspend fun removeInstalledToolchain(toolchain: ToolchainEntity) = withContext(Dispatchers.IO) {
         val dir = File(toolchain.installationPath)
         if (dir.exists() && dir.canonicalPath.startsWith(repository.toolchainsDir.canonicalPath)) {
             dir.deleteRecursively()
         }
+        val partFile = File(File(context.filesDir, "download_cache"), "${toolchain.toolchainId}.part")
+        if (partFile.exists()) {
+            partFile.delete()
+        }
         repository.deleteToolchain(toolchain.toolchainId)
+    }
+
+    suspend fun removeAllInstalledToolchains(): Int = withContext(Dispatchers.IO) {
+        val all = repository.getAllToolchains()
+        var removed = 0
+        for (tc in all) {
+            removeInstalledToolchain(tc)
+            removed++
+        }
+        val dlCache = File(context.filesDir, "download_cache")
+        if (dlCache.exists()) {
+            dlCache.deleteRecursively()
+        }
+        removed
     }
 
     suspend fun syncDiskInventory() = withContext(Dispatchers.IO) {

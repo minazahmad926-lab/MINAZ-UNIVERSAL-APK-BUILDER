@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -59,26 +60,41 @@ fun RequirementsAndDownloadsScreen(
     installedToolchains: List<ToolchainEntity>,
     downloads: List<DownloadEntity>,
     activeProgress: Map<String, ActiveDownloadProgress>,
+    missingDownloadableTools: List<ToolchainManifestItem> = emptyList(),
     onApproveDownload: (ToolchainManifestItem) -> Unit,
+    onApproveBatchDownload: (List<ToolchainManifestItem>) -> Unit = {},
     onCancelDownload: (String) -> Unit,
     onRemoveToolchain: (ToolchainEntity) -> Unit,
-    onRefreshProbe: () -> Unit
+    onRemoveAllToolchains: () -> Unit = {},
+    onRefreshProbe: () -> Unit,
+    getToolchainDiskSizeBytes: (ToolchainEntity) -> Long = { 0L }
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
     var pendingApprovalItem by remember { mutableStateOf<ToolchainManifestItem?>(null) }
+    var showBatchApprovalDialog by remember { mutableStateOf(false) }
+    var pendingDeleteToolchain by remember { mutableStateOf<ToolchainEntity?>(null) }
+    var showDeleteAllDialog by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize()) {
         TabRow(selectedTabIndex = selectedTab) {
             Tab(
                 selected = selectedTab == 0,
                 onClick = { selectedTab = 0 },
-                text = { Text("Requirements") },
+                text = {
+                    Text(
+                        if (missingDownloadableTools.isNotEmpty()) {
+                            "Requirements (${missingDownloadableTools.size})"
+                        } else {
+                            "Requirements"
+                        }
+                    )
+                },
                 modifier = Modifier.testTag("tab_requirements")
             )
             Tab(
                 selected = selectedTab == 1,
                 onClick = { selectedTab = 1 },
-                text = { Text("Toolchains & Downloads") },
+                text = { Text("Toolchains (${installedToolchains.size})") },
                 modifier = Modifier.testTag("tab_toolchains")
             )
         }
@@ -88,6 +104,33 @@ fun RequirementsAndDownloadsScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            if (activeProgress.isNotEmpty()) {
+                item { SectionHeader(title = "Active Downloads") }
+                items(activeProgress.values.toList(), key = { "progress_${it.downloadId}" }) { prog ->
+                    val frac = if (prog.totalBytes > 0) (prog.downloadedBytes.toFloat() / prog.totalBytes).coerceIn(0f, 1f) else 0f
+                    MinazCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(prog.componentName, style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "${prog.status} • ${prog.downloadedBytes / (1024 * 1024)} / ${prog.totalBytes / (1024 * 1024)} MB • ${prog.speedBytesPerSec / 1024} KB/s",
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                            IconButton(onClick = { onCancelDownload(prog.downloadId) }) {
+                                Icon(Icons.Default.Cancel, contentDescription = "Cancel download")
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
+                    }
+                }
+            }
+
             if (selectedTab == 0) {
                 if (requirements == null) {
                     item {
@@ -108,6 +151,46 @@ fun RequirementsAndDownloadsScreen(
                             subtitle = "${requirements.projectType.displayName} • Est. Download ${requirements.totalEstimatedDownloadMb} MB • Storage ${requirements.totalEstimatedStorageMb} MB"
                         )
                     }
+
+                    if (missingDownloadableTools.isNotEmpty()) {
+                        val batchDlMb = missingDownloadableTools.sumOf { (it.estimatedSizeBytes / (1024 * 1024)).toInt() }
+                        val batchDiskMb = missingDownloadableTools.sumOf { it.requiredStorageMb }
+                        item {
+                            MinazCard(borderColor = MaterialTheme.colorScheme.primary) {
+                                Text(
+                                    "Missing Tools Ready to Download (${missingDownloadableTools.size})",
+                                    style = MaterialTheme.typography.titleLarge
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "Review the scanned toolchains below (~$batchDlMb MB download, ~$batchDiskMb MB storage). Downloads start only after your explicit approval and can be deleted at any time.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                missingDownloadableTools.forEach { tool ->
+                                    Text(
+                                        "• ${tool.componentName} ${tool.version} (~${tool.estimatedSizeBytes / (1024 * 1024)} MB)",
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                                Spacer(Modifier.height(10.dp))
+                                Button(
+                                    onClick = { showBatchApprovalDialog = true },
+                                    enabled = activeProgress.isEmpty(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("download_all_missing_button")
+                                ) {
+                                    Icon(Icons.Default.CloudDownload, contentDescription = null)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Approve & Download All Missing (${missingDownloadableTools.size})")
+                                }
+                            }
+                        }
+                    }
+
                     item {
                         MinazCard {
                             KeyValueRow("Signing Requirements", requirements.signingRequirements)
@@ -129,7 +212,9 @@ fun RequirementsAndDownloadsScreen(
                             }
                         }
                     }
+
                     items(requirements.items) { item ->
+                        val matchingInstalled = findMatchingInstalledToolchain(item.componentName, installedToolchains)
                         MinazCard {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -154,6 +239,20 @@ fun RequirementsAndDownloadsScreen(
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(item.notes, style = MaterialTheme.typography.bodySmall)
+                            if (matchingInstalled != null) {
+                                Spacer(Modifier.height(8.dp))
+                                OutlinedButton(
+                                    onClick = { pendingDeleteToolchain = matchingInstalled },
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("delete_req_tool_${matchingInstalled.toolchainId}")
+                                ) {
+                                    Icon(Icons.Default.DeleteOutline, contentDescription = null)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Delete Installed (${matchingInstalled.componentVersion})")
+                                }
+                            }
                         }
                     }
                 }
@@ -203,33 +302,6 @@ fun RequirementsAndDownloadsScreen(
                     }
                 }
 
-                if (activeProgress.isNotEmpty()) {
-                    item { SectionHeader(title = "Active Downloads") }
-                    items(activeProgress.values.toList(), key = { it.downloadId }) { prog ->
-                        val frac = if (prog.totalBytes > 0) (prog.downloadedBytes.toFloat() / prog.totalBytes).coerceIn(0f, 1f) else 0f
-                        MinazCard {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(prog.componentName, style = MaterialTheme.typography.titleMedium)
-                                    Text(
-                                        "${prog.status} • ${prog.downloadedBytes / (1024 * 1024)} / ${prog.totalBytes / (1024 * 1024)} MB • ${prog.speedBytesPerSec / 1024} KB/s",
-                                        style = MaterialTheme.typography.labelMedium
-                                    )
-                                }
-                                IconButton(onClick = { onCancelDownload(prog.downloadId) }) {
-                                    Icon(Icons.Default.Cancel, contentDescription = "Cancel download")
-                                }
-                            }
-                            Spacer(Modifier.height(8.dp))
-                            LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
-                        }
-                    }
-                }
-
                 item {
                     SectionHeader(
                         title = "Verified Toolchain Catalog",
@@ -255,11 +327,28 @@ fun RequirementsAndDownloadsScreen(
                                 )
                             }
                             if (installed != null) {
-                                StatusBadge(
-                                    label = "INSTALLED",
-                                    containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                                    contentColor = MaterialTheme.colorScheme.onTertiaryContainer
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    StatusBadge(
+                                        label = "INSTALLED",
+                                        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                                    )
+                                    IconButton(
+                                        onClick = { pendingDeleteToolchain = installed },
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("delete_catalog_${item.id}")
+                                    ) {
+                                        Icon(
+                                            Icons.Default.DeleteOutline,
+                                            contentDescription = "Delete ${item.componentName}",
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                }
                             } else {
                                 Button(
                                     onClick = { pendingApprovalItem = item },
@@ -279,8 +368,32 @@ fun RequirementsAndDownloadsScreen(
                 }
 
                 if (installedToolchains.isNotEmpty()) {
-                    item { SectionHeader(title = "Installed Inventory") }
+                    item {
+                        SectionHeader(
+                            title = "Installed Inventory (${installedToolchains.size})",
+                            subtitle = "Delete unused tools anytime to reclaim device storage",
+                            trailing = {
+                                OutlinedButton(
+                                    onClick = { showDeleteAllDialog = true },
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("delete_all_toolchains_button")
+                                ) {
+                                    Icon(Icons.Default.DeleteOutline, contentDescription = null)
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Delete All")
+                                }
+                            }
+                        )
+                    }
                     items(installedToolchains, key = { it.toolchainId }) { tc ->
+                        val sizeBytes = remember(tc.toolchainId, tc.installedAt) { getToolchainDiskSizeBytes(tc) }
+                        val sizeLabel = if (sizeBytes >= 1024 * 1024) {
+                            "${sizeBytes / (1024 * 1024)} MB on disk"
+                        } else {
+                            "${sizeBytes / 1024} KB on disk"
+                        }
                         MinazCard {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -290,7 +403,7 @@ fun RequirementsAndDownloadsScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text("${tc.componentName} ${tc.componentVersion}", style = MaterialTheme.typography.titleMedium)
                                     Text(
-                                        "${tc.verificationStatus} • ${tc.installationStatus}",
+                                        "${tc.verificationStatus} • ${tc.installationStatus} • $sizeLabel",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.primary
                                     )
@@ -300,11 +413,16 @@ fun RequirementsAndDownloadsScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                IconButton(
-                                    onClick = { onRemoveToolchain(tc) },
-                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                OutlinedButton(
+                                    onClick = { pendingDeleteToolchain = tc },
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("delete_inventory_${tc.toolchainId}")
                                 ) {
-                                    Icon(Icons.Default.DeleteOutline, contentDescription = "Remove ${tc.componentName}")
+                                    Icon(Icons.Default.DeleteOutline, contentDescription = "Delete ${tc.componentName}")
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Delete")
                                 }
                             }
                         }
@@ -361,5 +479,113 @@ fun RequirementsAndDownloadsScreen(
                 OutlinedButton(onClick = { pendingApprovalItem = null }) { Text("Cancel") }
             }
         )
+    }
+
+    if (showBatchApprovalDialog && missingDownloadableTools.isNotEmpty()) {
+        val totalDlMb = missingDownloadableTools.sumOf { (it.estimatedSizeBytes / (1024 * 1024)).toInt() }
+        val totalDiskMb = missingDownloadableTools.sumOf { it.requiredStorageMb }
+        AlertDialog(
+            onDismissRequest = { showBatchApprovalDialog = false },
+            title = { Text("Approve All Missing Tools (${missingDownloadableTools.size})") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    KeyValueRow("Total Est. Download", "$totalDlMb MB")
+                    KeyValueRow("Total Est. Storage", "$totalDiskMb MB")
+                    missingDownloadableTools.forEach { item ->
+                        Text(
+                            "• ${item.componentName} ${item.version} (${item.license})\n  ${item.downloadUrl}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onApproveBatchDownload(missingDownloadableTools)
+                        showBatchApprovalDialog = false
+                    },
+                    modifier = Modifier.testTag("confirm_batch_download_button")
+                ) {
+                    Text("Approve & Download All")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showBatchApprovalDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    pendingDeleteToolchain?.let { tc ->
+        val sizeBytes = remember(tc.toolchainId) { getToolchainDiskSizeBytes(tc) }
+        AlertDialog(
+            onDismissRequest = { pendingDeleteToolchain = null },
+            title = { Text("Delete Downloaded Toolchain?") },
+            text = {
+                Text(
+                    "Remove ${tc.componentName} ${tc.componentVersion} from local storage (${sizeBytes / (1024 * 1024)} MB) and update project requirements? You can re-download it later if needed."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onRemoveToolchain(tc)
+                        pendingDeleteToolchain = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier.testTag("confirm_delete_toolchain_button")
+                ) {
+                    Text("Delete Toolchain")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { pendingDeleteToolchain = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showDeleteAllDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteAllDialog = false },
+            title = { Text("Delete All Downloaded Tools?") },
+            text = {
+                Text("Remove all ${installedToolchains.size} installed toolchain(s) and clear the download cache to free device storage?")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onRemoveAllToolchains()
+                        showDeleteAllDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier.testTag("confirm_delete_all_toolchains_button")
+                ) {
+                    Text("Delete All")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showDeleteAllDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+private fun findMatchingInstalledToolchain(
+    componentName: String,
+    installedToolchains: List<ToolchainEntity>
+): ToolchainEntity? {
+    val lower = componentName.lowercase()
+    val targetTypes = when {
+        "jdk" in lower || "java development kit" in lower -> setOf("JDK")
+        "gradle distribution" in lower -> setOf("GRADLE")
+        "android sdk platform" in lower -> setOf("ANDROID_PLATFORM", "CMDLINE_TOOLS")
+        "android sdk build-tools" in lower -> setOf("BUILD_TOOLS", "CMDLINE_TOOLS")
+        "ndk" in lower -> setOf("NDK")
+        "flutter" in lower -> setOf("FLUTTER")
+        "node.js" in lower -> setOf("NODEJS")
+        else -> emptySet()
+    }
+    return installedToolchains.firstOrNull {
+        it.installationStatus == "INSTALLED" && it.componentType in targetTypes
     }
 }

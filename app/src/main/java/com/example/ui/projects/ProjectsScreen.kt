@@ -54,6 +54,8 @@ fun ProjectsScreen(
     scanReport: ProjectScanReport?,
     projectFiles: List<String>,
     selectedFilePreview: Pair<String, String>?,
+    missingToolsCount: Int = 0,
+    missingDownloadMb: Int = 0,
     onSelectProject: (ProjectEntity) -> Unit,
     onRescanProject: (ProjectEntity) -> Unit,
     onDeleteProject: (String) -> Unit,
@@ -181,6 +183,14 @@ fun ProjectsScreen(
                             AssistChip(onClick = {}, label = { Text(variant) })
                         }
                     }
+                    if (missingToolsCount > 0) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = "$missingToolsCount missing tool(s) (~$missingDownloadMb MB) needed before building. Review and approve downloads in Tools.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
                     Spacer(Modifier.height(12.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -193,7 +203,7 @@ fun ProjectsScreen(
                                 .minimumInteractiveComponentSize()
                                 .testTag("open_requirements_button")
                         ) {
-                            Text("Requirements")
+                            Text(if (missingToolsCount > 0) "Download Tools ($missingToolsCount)" else "Requirements")
                         }
                         Button(
                             onClick = onOpenBuildConsole,
