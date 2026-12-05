@@ -21,7 +21,7 @@ import com.example.core.domain.ToolchainManifestItem
 import com.example.core.security.ScriptSecurityReport
 import com.example.engine.LiveBuildStatus
 import com.example.ui.artifacts.ApkLibraryAndSigningScreen
-import com.example.ui.build.BuildConsoleScreen
+import com.example.ui.console.BuildConsoleScreen
 import com.example.ui.dashboard.DashboardScreen
 import com.example.ui.projects.ProjectsScreen
 import com.example.ui.requirements.RequirementsAndDownloadsScreen
