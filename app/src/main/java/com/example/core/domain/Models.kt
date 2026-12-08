@@ -64,6 +64,47 @@ enum class BuildState {
     }
 }
 
+enum class ProjectCapabilityTier(val label: String) {
+    ON_DEVICE_BUILDABLE("On-Device Buildable"),
+    ADAPTER_BLOCKED_HOST_SDK("Adapter Registered — Host SDK Blocked"),
+    SCAN_ONLY_EXTERNAL_EXPORT("Scan Only — External Desktop Export Required"),
+    UNSUPPORTED_UNKNOWN("Unsupported / Unknown Build System")
+}
+
+data class ProjectCapabilityAssessment(
+    val tier: ProjectCapabilityTier,
+    val canBuildOnDevice: Boolean,
+    val adapterStatus: String,
+    val reason: String,
+    val requiredExternalDesktopSteps: List<String> = emptyList()
+)
+
+data class SbomDependencyEntry(
+    val coordinate: String,
+    val licenseHint: String,
+    val scope: String = "implementation"
+)
+
+data class ProjectIntelligenceSummary(
+    val conventionPlugins: List<String> = emptyList(),
+    val versionCatalogLibraries: List<String> = emptyList(),
+    val sbomDependencies: List<SbomDependencyEntry> = emptyList(),
+    val duplicateResources: List<String> = emptyList(),
+    val availableGradleTasks: List<String> = emptyList()
+)
+
+enum class BuildPhase(val label: String, val fraction: Float) {
+    VALIDATING("Pre-flight Validation", 0.10f),
+    CONFIGURE("Gradle Configure", 0.25f),
+    COMPILING("Compiling Sources & Resources", 0.55f),
+    PACKAGING("DEX & APK Packaging", 0.80f),
+    SIGNING("Signing APK", 0.90f),
+    VALIDATING_APK("Verifying APK Output", 0.96f),
+    COMPLETE("Completed", 1.0f),
+    FAILED("Failed", 1.0f),
+    CANCELLED("Cancelled", 1.0f)
+}
+
 data class ScannedModule(
     val gradlePath: String,
     val directoryPath: String,
@@ -111,7 +152,10 @@ data class ProjectScanReport(
     val warnings: List<String>,
     val errors: List<String>,
     val securityReport: ScriptSecurityReport,
-    val scannedAt: Long
+    val scannedAt: Long,
+    val projectHash: String = "",
+    val capabilityAssessment: ProjectCapabilityAssessment? = null,
+    val intelligence: ProjectIntelligenceSummary? = null
 )
 
 data class RequirementItem(
@@ -156,7 +200,11 @@ data class DeviceRuntimeCapabilities(
     val dalvikVmAvailable: Boolean,
     val executableJavaPath: String?,
     val executableGradlePath: String?,
-    val notes: List<String>
+    val notes: List<String>,
+    val prootPath: String? = null,
+    val javaElfSummary: String? = null,
+    val thermalStatus: String = "Nominal",
+    val isLowMemory: Boolean = false
 )
 
 data class ValidationCheckResult(
@@ -220,7 +268,8 @@ data class BuildErrorReport(
     val confidencePercent: Int,
     val recommendedAction: String,
     val requiredPermission: String,
-    val repairRisk: RepairRisk
+    val repairRisk: RepairRisk,
+    val citedLogLines: List<String> = emptyList()
 )
 
 data class RepairProposal(
@@ -254,7 +303,14 @@ data class ApkValidationReport(
     val signerSummary: String,
     val sha256: String,
     val isValidForDelivery: Boolean,
-    val validationErrors: List<String>
+    val validationErrors: List<String>,
+    val supportedAbis: List<String> = emptyList(),
+    val cryptographicSignatureVerified: Boolean = false,
+    val certSha256Fingerprint: String? = null,
+    val apkSizeBreakdown: Map<String, Long> = emptyMap(),
+    val duplicateResourceEntries: List<String> = emptyList(),
+    val installCompatibilityNote: String = "",
+    val packageCollisionWarning: String? = null
 )
 
 data class KeystoreInfo(
@@ -280,5 +336,6 @@ data class ToolchainManifestItem(
     val requiredStorageMb: Int,
     val license: String,
     val compatibilityNotes: String,
-    val isBionicCompatibleOnStockAndroid: Boolean
+    val isBionicCompatibleOnStockAndroid: Boolean,
+    val manifestSealSha256: String = ""
 )

@@ -25,12 +25,16 @@ import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -130,6 +134,8 @@ fun MinazAppShell(vm: MinazViewModel) {
     val toolchains by vm.toolchains.collectAsStateWithLifecycle()
     val downloads by vm.downloads.collectAsStateWithLifecycle()
     val activeProgress by vm.activeDownloadProgress.collectAsStateWithLifecycle()
+    val activeImportProgress by vm.activeImportProgress.collectAsStateWithLifecycle()
+    val pendingDuplicateImport by vm.pendingDuplicateImport.collectAsStateWithLifecycle()
     val builds by vm.builds.collectAsStateWithLifecycle()
     val liveStatus by vm.liveBuildStatus.collectAsStateWithLifecycle()
     val logs by vm.selectedBuildLogs.collectAsStateWithLifecycle()
@@ -142,6 +148,10 @@ fun MinazAppShell(vm: MinazViewModel) {
     val keystoreFiles by vm.keystoreFiles.collectAsStateWithLifecycle()
     val unlockedKeystores by vm.unlockedKeystores.collectAsStateWithLifecycle()
     val themeMode by vm.themeMode.collectAsStateWithLifecycle()
+    val optInTelemetry by vm.optInTelemetry.collectAsStateWithLifecycle()
+    val includeLintTask by vm.includeLintTask.collectAsStateWithLifecycle()
+    val approvedScriptHashes by vm.approvedScriptHashes.collectAsStateWithLifecycle()
+    val diskCleanupPreview by vm.diskCleanupPreview.collectAsStateWithLifecycle()
     val projectFiles by vm.projectFiles.collectAsStateWithLifecycle()
     val selectedFilePreview by vm.selectedFilePreview.collectAsStateWithLifecycle()
     val missingDownloadableTools by vm.missingDownloadableTools.collectAsStateWithLifecycle()
@@ -189,6 +199,14 @@ fun MinazAppShell(vm: MinazViewModel) {
         }
     }
 
+    val localJdkLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            vm.importLocalToolchainUri(uri, componentType = "JDK", versionLabel = "local-bionic")
+        }
+    }
+
     val apkInspectLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -218,6 +236,12 @@ fun MinazAppShell(vm: MinazViewModel) {
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
         if (uri != null) vm.exportDatabaseBackup(uri)
+    }
+
+    val diagnosticsExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) vm.exportDiagnosticBundleToUri(uri)
     }
 
     val logsExportLauncher = rememberLauncherForActivityResult(
@@ -302,6 +326,12 @@ fun MinazAppShell(vm: MinazViewModel) {
                                     vm.importGitUrl(url, branch)
                                     navigateTab(NavRoutes.PROJECTS)
                                 },
+                                onImportGitWithRef = { url, ref, refType ->
+                                    vm.importGitUrl(url, ref, refType)
+                                    navigateTab(NavRoutes.PROJECTS)
+                                },
+                                activeImportProgress = activeImportProgress,
+                                onCancelImport = { vm.cancelActiveImport() },
                                 onCreateProject = { name, pkg, compose, minSdk ->
                                     vm.createNewProject(name, pkg, compose, minSdk)
                                     navigateTab(NavRoutes.PROJECTS)
@@ -353,11 +383,16 @@ fun MinazAppShell(vm: MinazViewModel) {
                                 onRemoveToolchain = { vm.removeToolchain(it) },
                                 onRemoveAllToolchains = { vm.removeAllToolchains() },
                                 onRefreshProbe = { vm.refreshDeviceCapabilities() },
-                                getToolchainDiskSizeBytes = { vm.getToolchainDiskSizeBytes(it) }
+                                getToolchainDiskSizeBytes = { vm.getToolchainDiskSizeBytes(it) },
+                                onImportLocalJdk = {
+                                    localJdkLauncher.launch(arrayOf("application/gzip", "application/x-gzip", "application/zip", "*/*"))
+                                },
+                                onVerifyIntegrity = { vm.syncToolchainIntegrity() }
                             )
                         }
 
                         composable(NavRoutes.BUILD) {
+                            val scriptApproved = scanReport?.projectHash?.let { it in approvedScriptHashes } ?: true
                             BuildConsoleScreen(
                                 scanReport = scanReport,
                                 buildPlan = buildPlan,
@@ -373,7 +408,10 @@ fun MinazAppShell(vm: MinazViewModel) {
                                 onRunAiAnalysis = { vm.runAiErrorAnalysis() },
                                 onApplyPatch = { vm.applyApprovedRepairPatch(it) },
                                 onRollbackPatch = { vm.rollbackLastPatch() },
-                                onExportLogs = { logsExportLauncher.launch("minaz_build_logs.txt") }
+                                onExportLogs = { logsExportLauncher.launch("minaz_build_logs.txt") },
+                                includeLintTask = includeLintTask,
+                                onToggleIncludeLint = { vm.setIncludeLintTask(it) },
+                                isScriptHashApproved = scriptApproved
                             )
                         }
 
@@ -405,7 +443,8 @@ fun MinazAppShell(vm: MinazViewModel) {
                                     keystoreImportLauncher.launch(arrayOf("*/*"))
                                 },
                                 onUnlockKeystore = { file, pass -> vm.unlockKeystoreFile(file, pass) },
-                                onBuildAgain = { navigateTab(NavRoutes.BUILD) }
+                                onBuildAgain = { navigateTab(NavRoutes.BUILD) },
+                                onDeleteArtifact = { vm.deleteArtifact(it) }
                             )
                         }
 
@@ -419,12 +458,44 @@ fun MinazAppShell(vm: MinazViewModel) {
                                 onSelectBuild = { build ->
                                     vm.selectBuildForInspection(build)
                                     navigateTab(NavRoutes.BUILD)
-                                }
+                                },
+                                diskCleanupPreview = diskCleanupPreview,
+                                optInTelemetry = optInTelemetry,
+                                onSetOptInTelemetry = { vm.setOptInTelemetry(it) },
+                                onExportDiagnostics = { diagnosticsExportLauncher.launch("minaz_diagnostics.json") }
                             )
                         }
                     }
                 }
             }
         }
+    }
+
+    pendingDuplicateImport?.let { pending ->
+        AlertDialog(
+            onDismissRequest = { vm.dismissDuplicateConflict() },
+            title = { Text("Duplicate Project Detected") },
+            text = {
+                Text(
+                    "Workspace already contains '${pending.conflict.existingProject.projectName}' " +
+                        "(fingerprint ${pending.conflict.sourceFingerprint.take(12)}...). " +
+                        "Back up the existing workspace and overwrite it with '${pending.conflict.incomingName}'?"
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { vm.confirmDuplicateOverwrite() },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary),
+                    modifier = Modifier.testTag("confirm_duplicate_overwrite_button")
+                ) {
+                    Text("Backup & Overwrite")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { vm.dismissDuplicateConflict() }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }

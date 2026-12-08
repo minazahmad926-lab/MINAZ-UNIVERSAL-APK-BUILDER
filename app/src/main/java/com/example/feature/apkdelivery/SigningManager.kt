@@ -48,33 +48,37 @@ class SigningManager(
         storePassword: CharArray,
         validityYears: Int = 25
     ): KeystoreInfo {
-        require(storePassword.size >= 6) { "Keystore password must be at least 6 characters." }
-        val cleanFileName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
-            .let { if (it.endsWith(".p12")) it else "$it.p12" }
-        val outFile = File(keystoresDir, cleanFileName)
+        try {
+            require(storePassword.size >= 6) { "Keystore password must be at least 6 characters." }
+            val cleanFileName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .let { if (it.endsWith(".p12")) it else "$it.p12" }
+            val outFile = File(keystoresDir, cleanFileName)
 
-        val keyPairGenerator = KeyPairGenerator.getInstance("RSA")
-        keyPairGenerator.initialize(2048, SecureRandom())
-        val keyPair = keyPairGenerator.generateKeyPair()
+            val keyPairGenerator = KeyPairGenerator.getInstance("RSA")
+            keyPairGenerator.initialize(2048, SecureRandom())
+            val keyPair = keyPairGenerator.generateKeyPair()
 
-        val cert = generateSelfSignedX509Certificate(
-            keyPair = keyPair,
-            commonName = commonName.ifBlank { "MINAZ Release" },
-            organization = organization.ifBlank { "MINAZ Builder" },
-            validityDays = validityYears * 365L
-        )
+            val cert = generateSelfSignedX509Certificate(
+                keyPair = keyPair,
+                commonName = commonName.ifBlank { "MINAZ Release" },
+                organization = organization.ifBlank { "MINAZ Builder" },
+                validityDays = validityYears * 365L
+            )
 
-        val ks = KeyStore.getInstance("PKCS12")
-        ks.load(null, null)
-        ks.setKeyEntry(alias, keyPair.private, storePassword, arrayOf(cert))
-        FileOutputStream(outFile).use { fos ->
-            ks.store(fos, storePassword)
+            val ks = KeyStore.getInstance("PKCS12")
+            ks.load(null, null)
+            ks.setKeyEntry(alias, keyPair.private, storePassword, arrayOf(cert))
+            FileOutputStream(outFile).use { fos ->
+                ks.store(fos, storePassword)
+            }
+
+            val credKey = credentialKeyFor(outFile, alias)
+            credentialStore.storeSecret(credKey, storePassword)
+
+            return buildKeystoreInfo(outFile, alias, "PKCS12", cert, hasCred = true)
+        } finally {
+            storePassword.fill('\u0000')
         }
-
-        val credKey = credentialKeyFor(outFile, alias)
-        credentialStore.storeSecret(credKey, storePassword)
-
-        return buildKeystoreInfo(outFile, alias, "PKCS12", cert, hasCred = true)
     }
 
     fun importKeystoreFromUri(
@@ -82,22 +86,34 @@ class SigningManager(
         displayFileName: String,
         storePassword: CharArray
     ): List<KeystoreInfo> {
-        val cleanName = displayFileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val destFile = File(keystoresDir, cleanName)
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(destFile).use { output ->
-                input.copyTo(output)
-            }
-        } ?: throw IllegalStateException("Unable to read selected keystore URI.")
+        try {
+            val cleanName = displayFileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val destFile = File(keystoresDir, cleanName)
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(destFile).use { output ->
+                    input.copyTo(output)
+                }
+            } ?: throw IllegalStateException("Unable to read selected keystore URI.")
 
-        val infos = inspectKeystore(destFile, storePassword)
-        infos.forEach { info ->
-            credentialStore.storeSecret(credentialKeyFor(destFile, info.alias), storePassword)
+            val infos = inspectKeystoreInternal(destFile, storePassword)
+            infos.forEach { info ->
+                credentialStore.storeSecret(credentialKeyFor(destFile, info.alias), storePassword)
+            }
+            return infos
+        } finally {
+            storePassword.fill('\u0000')
         }
-        return infos
     }
 
     fun inspectKeystore(file: File, storePassword: CharArray): List<KeystoreInfo> {
+        return try {
+            inspectKeystoreInternal(file, storePassword)
+        } finally {
+            storePassword.fill('\u0000')
+        }
+    }
+
+    private fun inspectKeystoreInternal(file: File, storePassword: CharArray): List<KeystoreInfo> {
         val typesToTry = when (file.extension.lowercase()) {
             "bks" -> listOf("BKS", "PKCS12", "JKS")
             "jks", "keystore" -> listOf("PKCS12", "JKS", "BKS")

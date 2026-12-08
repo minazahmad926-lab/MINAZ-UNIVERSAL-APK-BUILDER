@@ -23,15 +23,19 @@ import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -76,10 +80,15 @@ fun BuildConsoleScreen(
     onRunAiAnalysis: () -> Unit,
     onApplyPatch: (RepairProposal) -> Unit,
     onRollbackPatch: () -> Unit,
-    onExportLogs: () -> Unit
+    onExportLogs: () -> Unit,
+    includeLintTask: Boolean = false,
+    onToggleIncludeLint: (Boolean) -> Unit = {},
+    isScriptHashApproved: Boolean = true
 ) {
     var showBuildApprovalDialog by remember { mutableStateOf(false) }
     var pendingPatchApproval by remember { mutableStateOf<RepairProposal?>(null) }
+    var logSearchQuery by remember { mutableStateOf("") }
+    var logLevelFilter by remember { mutableStateOf("ALL") }
 
     val isBuilding = liveStatus.state in setOf(
         BuildState.VALIDATING,
@@ -88,6 +97,14 @@ fun BuildConsoleScreen(
         BuildState.VALIDATING_ARTIFACT,
         BuildState.CANCELLING
     )
+
+    val filteredLogs = remember(logs, logSearchQuery, logLevelFilter) {
+        logs.filter { entry ->
+            val levelOk = logLevelFilter == "ALL" || entry.logLevel.equals(logLevelFilter, ignoreCase = true)
+            val queryOk = logSearchQuery.isBlank() || entry.logMessage.contains(logSearchQuery, ignoreCase = true)
+            levelOk && queryOk
+        }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -147,7 +164,15 @@ fun BuildConsoleScreen(
                             )
                         }
                     }
-                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = includeLintTask,
+                            onCheckedChange = onToggleIncludeLint,
+                            modifier = Modifier.testTag("include_lint_checkbox")
+                        )
+                        Text("Run Android Lint task before assembly", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Spacer(Modifier.height(4.dp))
                     KeyValueRow("Adapter", buildPlan.buildAdapterName)
                     KeyValueRow("Tasks", buildPlan.gradleTasks.joinToString(" ").ifBlank { "None" })
                     KeyValueRow("Command", buildPlan.commandLine.joinToString(" ").ifBlank { "Blocked" })
@@ -222,19 +247,38 @@ fun BuildConsoleScreen(
                     }
                     if (isBuilding) {
                         Spacer(Modifier.height(10.dp))
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        LinearProgressIndicator(
+                            progress = { liveStatus.phase.fraction },
+                            modifier = Modifier.fillMaxWidth()
+                        )
                         Spacer(Modifier.height(4.dp))
-                        Text(liveStatus.progressMessage, style = MaterialTheme.typography.labelMedium)
+                        val etaNote = liveStatus.groundedEtaSeconds?.let { " • ETA ~${it}s (from prior build)" } ?: ""
+                        Text(
+                            "${liveStatus.phase.label}: ${liveStatus.progressMessage} • Elapsed ${liveStatus.elapsedSeconds}s$etaNote",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        if (liveStatus.memoryWarning != null || liveStatus.thermalWarning != null) {
+                            Spacer(Modifier.height(4.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    listOfNotNull(liveStatus.memoryWarning, liveStatus.thermalWarning).joinToString(" • "),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // Live Build Console Logs
+        // Live Build Console Logs with search & level filter
         item {
             SectionHeader(
                 title = "Live Build Console",
-                subtitle = "${logs.size} redacted log line(s)",
+                subtitle = "${filteredLogs.size}/${logs.size} redacted log line(s)",
                 trailing = {
                     OutlinedButton(
                         onClick = onExportLogs,
@@ -249,6 +293,30 @@ fun BuildConsoleScreen(
                     }
                 }
             )
+            if (logs.isNotEmpty()) {
+                OutlinedTextField(
+                    value = logSearchQuery,
+                    onValueChange = { logSearchQuery = it },
+                    label = { Text("Search logs") },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("log_search_input")
+                )
+                Spacer(Modifier.height(6.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("ALL", "ERROR", "WARN", "INFO").forEach { lvl ->
+                        FilterChip(
+                            selected = logLevelFilter == lvl,
+                            onClick = { logLevelFilter = lvl },
+                            label = { Text(lvl) },
+                            modifier = Modifier.testTag("log_filter_${lvl.lowercase()}")
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+            }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -256,14 +324,14 @@ fun BuildConsoleScreen(
                     .background(Color(0xFF060B14))
                     .padding(12.dp)
             ) {
-                if (logs.isEmpty()) {
+                if (filteredLogs.isEmpty()) {
                     Text(
-                        text = "$ waiting for approved build execution...",
+                        text = if (logs.isEmpty()) "$ waiting for approved build execution..." else "$ no log lines match filter.",
                         style = MaterialTheme.typography.labelMedium,
                         color = Color(0xFF64748B)
                     )
                 } else {
-                    logs.takeLast(120).forEach { entry ->
+                    filteredLogs.takeLast(140).forEach { entry ->
                         val color = when (entry.logLevel) {
                             "ERROR" -> Color(0xFFFB7185)
                             "WARN" -> Color(0xFFFBBF24)
@@ -285,7 +353,7 @@ fun BuildConsoleScreen(
             item {
                 SectionHeader(
                     title = "Build Error Analyzer",
-                    subtitle = "Evidence-based error classification + optional Gemini root-cause analysis"
+                    subtitle = "Deterministic classifier first + optional Gemini citations"
                 )
             }
             items(errorReports) { report ->
@@ -314,6 +382,16 @@ fun BuildConsoleScreen(
                             "Location: ${report.relevantFile}:${report.lineNumber ?: "?"}",
                             style = MaterialTheme.typography.labelSmall
                         )
+                    }
+                    if (report.citedLogLines.isNotEmpty()) {
+                        Spacer(Modifier.height(4.dp))
+                        report.citedLogLines.take(3).forEach { citation ->
+                            Text(
+                                citation,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }
@@ -367,15 +445,29 @@ fun BuildConsoleScreen(
                         }
                         is AiAnalysisUiState.Success -> {
                             Spacer(Modifier.height(10.dp))
-                            StatusBadge(
-                                label = "Model: ${aiState.analysis.modelUsed}",
-                                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                StatusBadge(
+                                    label = "Model: ${aiState.analysis.modelUsed}",
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                StatusBadge(
+                                    label = "${aiState.analysis.confidencePercent}% conf",
+                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
                             Spacer(Modifier.height(6.dp))
                             Text("Root Cause: ${aiState.analysis.rootCause}", style = MaterialTheme.typography.titleMedium)
                             Spacer(Modifier.height(4.dp))
                             Text(aiState.analysis.explanation, style = MaterialTheme.typography.bodySmall)
+                            if (aiState.analysis.citedLines.isNotEmpty()) {
+                                Spacer(Modifier.height(4.dp))
+                                Text("Log Citations:", style = MaterialTheme.typography.labelMedium)
+                                aiState.analysis.citedLines.forEach { cite ->
+                                    Text("• $cite", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
                             Spacer(Modifier.height(4.dp))
                             Text(
                                 "Retry Advice: ${aiState.analysis.retryRecommendation}",
@@ -442,6 +534,11 @@ fun BuildConsoleScreen(
                     }
                     KeyValueRow("Variant", buildPlan.buildVariant)
                     KeyValueRow("Command", buildPlan.commandLine.joinToString(" "))
+                    KeyValueRow("Project Script Hash", scanReport.projectHash.take(16).ifBlank { "unknown" })
+                    KeyValueRow(
+                        "Script Approval",
+                        if (isScriptHashApproved) "Approved for this hash" else "New / modified scripts — approval will bind this hash"
+                    )
                     KeyValueRow("External Repos", "${scanReport.securityReport.externalRepositories.size}")
                     KeyValueRow("Script Risk Findings", "${scanReport.securityReport.findings.size}")
                     if (!buildPlan.canExecuteOnThisDevice) {
@@ -461,7 +558,7 @@ fun BuildConsoleScreen(
                     },
                     modifier = Modifier.testTag("confirm_build_approval_button")
                 ) {
-                    Text("Approve & Execute")
+                    Text("Approve Hash & Execute")
                 }
             },
             dismissButton = {

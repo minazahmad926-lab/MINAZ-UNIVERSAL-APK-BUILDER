@@ -7,20 +7,51 @@ import android.provider.OpenableColumns
 import com.example.core.database.ProjectEntity
 import com.example.core.security.ZipSecurity
 import com.example.data.repository.MinazRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+enum class GitRefType(val label: String) {
+    BRANCH("Branch"),
+    TAG("Tag"),
+    COMMIT("Commit")
+}
+
+data class ActiveImportProgress(
+    val operation: String,
+    val processedFiles: Int,
+    val processedBytes: Long
+)
 
 data class ImportResult(
     val project: ProjectEntity,
     val importedFileCount: Int,
-    val importedBytes: Long
+    val importedBytes: Long,
+    val sourceFingerprint: String = "",
+    val backedUpWorkspacePath: String? = null
 )
+
+data class DuplicateImportConflict(
+    val existingProject: ProjectEntity,
+    val incomingName: String,
+    val sourceFingerprint: String
+)
+
+sealed interface ProjectImportOutcome {
+    data class Imported(val result: ImportResult) : ProjectImportOutcome
+    data class DuplicateConflict(val conflict: DuplicateImportConflict) : ProjectImportOutcome
+}
 
 class ProjectImporter(
     private val context: Context,
@@ -32,51 +63,85 @@ class ProjectImporter(
         .followRedirects(true)
         .build()
 
-    suspend fun importZipUri(uri: Uri, allowOverwrite: Boolean = false): ImportResult =
-        withContext(Dispatchers.IO) {
-            val projectId = UUID.randomUUID().toString()
-            val displayName = resolveDisplayName(uri)
-                ?.removeSuffix(".zip")
-                ?.takeIf { it.isNotBlank() }
-                ?: "ImportedProject_${projectId.take(6)}"
+    private val cancelRequested = AtomicBoolean(false)
 
-            val stagingDir = File(context.cacheDir, "import_stage_$projectId")
-            if (stagingDir.exists()) stagingDir.deleteRecursively()
-            stagingDir.mkdirs()
+    private val _activeImportProgress = MutableStateFlow<ActiveImportProgress?>(null)
+    val activeImportProgress: StateFlow<ActiveImportProgress?> = _activeImportProgress.asStateFlow()
 
-            try {
-                val extractResult = context.contentResolver.openInputStream(uri)?.use { stream ->
-                    ZipSecurity.safeExtract(stream, stagingDir, allowOverwrite = allowOverwrite)
-                } ?: throw IllegalStateException("Unable to open selected ZIP archive.")
+    fun cancelActiveImport() {
+        cancelRequested.set(true)
+    }
 
-                val detectedRoot = detectWrappedProjectRoot(stagingDir)
-                val destDir = File(repository.workspacesDir, sanitizeFolderName(displayName, projectId))
-                if (destDir.exists() && !allowOverwrite) {
-                    throw IllegalStateException("Workspace directory already exists: ${destDir.name}")
-                }
-                if (destDir.exists()) destDir.deleteRecursively()
-                detectedRoot.copyRecursively(destDir, overwrite = allowOverwrite)
-
-                val now = System.currentTimeMillis()
-                val entity = ProjectEntity(
-                    projectId = projectId,
-                    projectName = displayName,
-                    projectRoot = destDir.absolutePath,
-                    projectType = "PENDING_SCAN",
-                    buildSystem = "PENDING_SCAN",
-                    lastScannedAt = null,
-                    lastBuiltAt = null,
-                    createdAt = now,
-                    updatedAt = now
-                )
-                repository.upsertProject(entity)
-                ImportResult(entity, extractResult.extractedFilesCount, extractResult.totalBytesExtracted)
-            } finally {
-                stagingDir.deleteRecursively()
-            }
+    suspend fun importZipUri(uri: Uri, allowOverwrite: Boolean = false): ImportResult {
+        return when (val out = importZipWithSafetyCheck(uri, overwriteProjectId = if (allowOverwrite) "*" else null)) {
+            is ProjectImportOutcome.Imported -> out.result
+            is ProjectImportOutcome.DuplicateConflict ->
+                throw IllegalStateException("Project already exists: ${out.conflict.existingProject.projectName}")
         }
+    }
 
-    suspend fun importFolderTreeUri(treeUri: Uri): ImportResult = withContext(Dispatchers.IO) {
+    suspend fun importZipWithSafetyCheck(
+        uri: Uri,
+        overwriteProjectId: String? = null
+    ): ProjectImportOutcome = withContext(Dispatchers.IO) {
+        cancelRequested.set(false)
+        val projectId = UUID.randomUUID().toString()
+        val displayName = resolveDisplayName(uri)
+            ?.removeSuffix(".zip")
+            ?.takeIf { it.isNotBlank() }
+            ?: "ImportedProject_${projectId.take(6)}"
+
+        val stagingDir = File(context.cacheDir, "import_stage_$projectId")
+        if (stagingDir.exists()) stagingDir.deleteRecursively()
+        stagingDir.mkdirs()
+
+        try {
+            _activeImportProgress.value = ActiveImportProgress("Extracting $displayName...", 0, 0L)
+            val extractResult = context.contentResolver.openInputStream(uri)?.use { stream ->
+                ZipSecurity.safeExtract(
+                    inputStream = stream,
+                    destDir = stagingDir,
+                    allowOverwrite = true,
+                    isCancelled = { cancelRequested.get() }
+                )
+            } ?: throw IllegalStateException("Unable to open selected ZIP archive.")
+
+            val detectedRoot = detectWrappedProjectRoot(stagingDir)
+            val fingerprint = computeDirectoryFingerprint(detectedRoot)
+            _activeImportProgress.value = ActiveImportProgress(
+                "Finalizing $displayName",
+                extractResult.extractedFilesCount,
+                extractResult.totalBytesExtracted
+            )
+
+            finalizeWorkspaceImport(
+                candidateId = projectId,
+                displayName = displayName,
+                stagedRoot = detectedRoot,
+                fileCount = extractResult.extractedFilesCount,
+                totalBytes = extractResult.totalBytesExtracted,
+                fingerprint = fingerprint,
+                overwriteProjectId = overwriteProjectId
+            )
+        } finally {
+            _activeImportProgress.value = null
+            stagingDir.deleteRecursively()
+        }
+    }
+
+    suspend fun importFolderTreeUri(treeUri: Uri): ImportResult {
+        return when (val out = importFolderWithSafetyCheck(treeUri, overwriteProjectId = "*")) {
+            is ProjectImportOutcome.Imported -> out.result
+            is ProjectImportOutcome.DuplicateConflict ->
+                throw IllegalStateException("Project already exists: ${out.conflict.existingProject.projectName}")
+        }
+    }
+
+    suspend fun importFolderWithSafetyCheck(
+        treeUri: Uri,
+        overwriteProjectId: String? = null
+    ): ProjectImportOutcome = withContext(Dispatchers.IO) {
+        cancelRequested.set(false)
         val projectId = UUID.randomUUID().toString()
         val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
         val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
@@ -84,14 +149,15 @@ class ProjectImporter(
             ?.takeIf { it.isNotBlank() }
             ?: "FolderProject_${projectId.take(6)}"
 
-        val destDir = File(repository.workspacesDir, sanitizeFolderName(folderName, projectId))
-        if (destDir.exists()) destDir.deleteRecursively()
-        destDir.mkdirs()
+        val stagingDir = File(context.cacheDir, "folder_stage_$projectId")
+        if (stagingDir.exists()) stagingDir.deleteRecursively()
+        stagingDir.mkdirs()
 
         var fileCount = 0
         var totalBytes = 0L
 
         fun copyTreeRecursive(parentDocId: String, targetDir: File) {
+            if (cancelRequested.get()) throw CancellationException("Folder import cancelled.")
             val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
             val projection = arrayOf(
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -103,21 +169,20 @@ class ProjectImporter(
                 val nameIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
                 val mimeIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
                 while (cursor.moveToNext()) {
+                    if (cancelRequested.get()) throw CancellationException("Folder import cancelled.")
                     val childId = cursor.getString(idIdx)
                     val childName = cursor.getString(nameIdx) ?: continue
                     val mime = cursor.getString(mimeIdx) ?: ""
 
-                    // Prevent path traversal via malicious document display names
                     if (childName == "." || childName == ".." || childName.contains("/") || childName.contains("\\")) {
                         continue
                     }
-                    // Skip heavyweight local build caches from imported folders
-                    if (childName == ".gradle" || childName == "build" && mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    if (childName == ".gradle" || (childName == "build" && mime == DocumentsContract.Document.MIME_TYPE_DIR)) {
                         continue
                     }
 
                     val childTarget = File(targetDir, childName)
-                    if (!childTarget.canonicalPath.startsWith(destDir.canonicalPath + File.separator)) {
+                    if (!childTarget.canonicalPath.startsWith(stagingDir.canonicalPath + File.separator)) {
                         continue
                     }
 
@@ -125,102 +190,217 @@ class ProjectImporter(
                         childTarget.mkdirs()
                         copyTreeRecursive(childId, childTarget)
                     } else {
+                        fileCount++
+                        if (fileCount > MAX_SAF_FILES) {
+                            throw IllegalStateException("Folder exceeds safety limit of $MAX_SAF_FILES files.")
+                        }
                         val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
                         context.contentResolver.openInputStream(docUri)?.use { input ->
-                            FileOutputStream(childTarget).use { output ->
-                                totalBytes += input.copyTo(output)
+                            val copied = FileOutputStream(childTarget).use { output -> input.copyTo(output) }
+                            totalBytes += copied
+                            if (totalBytes > MAX_SAF_BYTES) {
+                                throw IllegalStateException("Folder exceeds safety limit of 2 GB.")
                             }
-                            fileCount++
+                        }
+                        if (fileCount % 25 == 0) {
+                            _activeImportProgress.value = ActiveImportProgress(
+                                "Copying $folderName ($fileCount files)",
+                                fileCount,
+                                totalBytes
+                            )
                         }
                     }
                 }
             }
         }
 
-        copyTreeRecursive(treeDocId, destDir)
-
-        val now = System.currentTimeMillis()
-        val entity = ProjectEntity(
-            projectId = projectId,
-            projectName = folderName,
-            projectRoot = destDir.absolutePath,
-            projectType = "PENDING_SCAN",
-            buildSystem = "PENDING_SCAN",
-            lastScannedAt = null,
-            lastBuiltAt = null,
-            createdAt = now,
-            updatedAt = now
-        )
-        repository.upsertProject(entity)
-        ImportResult(entity, fileCount, totalBytes)
+        try {
+            _activeImportProgress.value = ActiveImportProgress("Scanning folder $folderName...", 0, 0L)
+            copyTreeRecursive(treeDocId, stagingDir)
+            val fingerprint = computeDirectoryFingerprint(stagingDir)
+            finalizeWorkspaceImport(
+                candidateId = projectId,
+                displayName = folderName,
+                stagedRoot = stagingDir,
+                fileCount = fileCount,
+                totalBytes = totalBytes,
+                fingerprint = fingerprint,
+                overwriteProjectId = overwriteProjectId
+            )
+        } finally {
+            _activeImportProgress.value = null
+            stagingDir.deleteRecursively()
+        }
     }
 
-    suspend fun importFromGitHttpsUrl(rawUrl: String, branch: String = "main"): ImportResult =
-        withContext(Dispatchers.IO) {
-            val trimmed = rawUrl.trim().removeSuffix(".git").removeSuffix("/")
-            require(trimmed.startsWith("https://")) {
-                "Security Policy: Only HTTPS Git repository URLs are permitted."
-            }
-
-            val cleanBranch = branch.trim().ifBlank { "main" }
-            val archiveUrl = when {
-                trimmed.endsWith(".zip") -> trimmed
-                "github.com/" in trimmed -> "$trimmed/archive/refs/heads/$cleanBranch.zip"
-                "gitlab.com/" in trimmed -> {
-                    val repoName = trimmed.substringAfterLast("/")
-                    "$trimmed/-/archive/$cleanBranch/$repoName-$cleanBranch.zip"
-                }
-                else -> throw IllegalArgumentException(
-                    "Provide a direct HTTPS .zip archive URL or a GitHub/GitLab HTTPS repository URL."
-                )
-            }
-
-            val projectId = UUID.randomUUID().toString()
-            val repoDisplayName = trimmed.substringAfterLast("/").ifBlank { "GitProject" }
-            val tempZip = File(context.cacheDir, "git_import_$projectId.zip")
-            val stagingDir = File(context.cacheDir, "git_stage_$projectId")
-
-            try {
-                val request = Request.Builder().url(archiveUrl).get().build()
-                httpClient.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        throw IllegalStateException("Repository archive download failed (HTTP ${response.code}). Verify URL and branch '$cleanBranch'.")
-                    }
-                    val body = response.body ?: throw IllegalStateException("Empty HTTP response body.")
-                    FileOutputStream(tempZip).use { out ->
-                        body.byteStream().copyTo(out)
-                    }
-                }
-
-                stagingDir.mkdirs()
-                val extractResult = tempZip.inputStream().use { stream ->
-                    ZipSecurity.safeExtract(stream, stagingDir, allowOverwrite = false)
-                }
-
-                val detectedRoot = detectWrappedProjectRoot(stagingDir)
-                val destDir = File(repository.workspacesDir, sanitizeFolderName(repoDisplayName, projectId))
-                if (destDir.exists()) destDir.deleteRecursively()
-                detectedRoot.copyRecursively(destDir, overwrite = true)
-
-                val now = System.currentTimeMillis()
-                val entity = ProjectEntity(
-                    projectId = projectId,
-                    projectName = repoDisplayName,
-                    projectRoot = destDir.absolutePath,
-                    projectType = "PENDING_SCAN",
-                    buildSystem = "PENDING_SCAN",
-                    lastScannedAt = null,
-                    lastBuiltAt = null,
-                    createdAt = now,
-                    updatedAt = now
-                )
-                repository.upsertProject(entity)
-                ImportResult(entity, extractResult.extractedFilesCount, extractResult.totalBytesExtracted)
-            } finally {
-                tempZip.delete()
-                stagingDir.deleteRecursively()
-            }
+    suspend fun importFromGitHttpsUrl(
+        rawUrl: String,
+        ref: String = "main",
+        refType: GitRefType = GitRefType.BRANCH
+    ): ImportResult {
+        return when (val out = importFromGitWithSafetyCheck(rawUrl, ref, refType, overwriteProjectId = "*")) {
+            is ProjectImportOutcome.Imported -> out.result
+            is ProjectImportOutcome.DuplicateConflict ->
+                throw IllegalStateException("Project already exists: ${out.conflict.existingProject.projectName}")
         }
+    }
+
+    suspend fun importFromGitWithSafetyCheck(
+        rawUrl: String,
+        ref: String = "main",
+        refType: GitRefType = GitRefType.BRANCH,
+        overwriteProjectId: String? = null
+    ): ProjectImportOutcome = withContext(Dispatchers.IO) {
+        cancelRequested.set(false)
+        val trimmed = rawUrl.trim().removeSuffix(".git").removeSuffix("/")
+        require(trimmed.startsWith("https://")) {
+            "Security Policy: Only HTTPS Git repository URLs are permitted."
+        }
+
+        val cleanRef = ref.trim().ifBlank { "main" }
+        val archiveUrl = buildGitArchiveUrl(trimmed, cleanRef, refType)
+        val projectId = UUID.randomUUID().toString()
+        val repoDisplayName = trimmed.substringAfterLast("/").ifBlank { "GitProject" }
+        val tempZip = File(context.cacheDir, "git_import_$projectId.zip")
+        val stagingDir = File(context.cacheDir, "git_stage_$projectId")
+
+        try {
+            _activeImportProgress.value = ActiveImportProgress("Downloading $repoDisplayName ($cleanRef)...", 0, 0L)
+            val request = Request.Builder().url(archiveUrl).get().build()
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IllegalStateException(
+                        "Repository archive download failed (HTTP ${response.code}). Verify URL and ${refType.label} '$cleanRef'."
+                    )
+                }
+                val body = response.body ?: throw IllegalStateException("Empty HTTP response body.")
+                FileOutputStream(tempZip).use { out ->
+                    val buf = ByteArray(16 * 1024)
+                    var downloaded = 0L
+                    body.byteStream().use { input ->
+                        while (true) {
+                            if (cancelRequested.get()) throw CancellationException("Git download cancelled.")
+                            val read = input.read(buf)
+                            if (read == -1) break
+                            if (downloaded + read > MAX_SAF_BYTES) {
+                                throw IllegalStateException("Remote repository archive exceeds 2 GB safety limit.")
+                            }
+                            out.write(buf, 0, read)
+                            downloaded += read
+                        }
+                    }
+                }
+            }
+
+            _activeImportProgress.value = ActiveImportProgress("Extracting $repoDisplayName...", 0, tempZip.length())
+            stagingDir.mkdirs()
+            val extractResult = tempZip.inputStream().use { stream ->
+                ZipSecurity.safeExtract(
+                    inputStream = stream,
+                    destDir = stagingDir,
+                    allowOverwrite = true,
+                    isCancelled = { cancelRequested.get() }
+                )
+            }
+
+            val detectedRoot = detectWrappedProjectRoot(stagingDir)
+            val fingerprint = computeDirectoryFingerprint(detectedRoot)
+            finalizeWorkspaceImport(
+                candidateId = projectId,
+                displayName = repoDisplayName,
+                stagedRoot = detectedRoot,
+                fileCount = extractResult.extractedFilesCount,
+                totalBytes = extractResult.totalBytesExtracted,
+                fingerprint = fingerprint,
+                overwriteProjectId = overwriteProjectId
+            )
+        } finally {
+            _activeImportProgress.value = null
+            tempZip.delete()
+            stagingDir.deleteRecursively()
+        }
+    }
+
+    /**
+     * Checks existing projects by name or source fingerprint; backs up any existing workspace
+     * cleanly before atomic overwrite and restores it on copy failure (F-07).
+     */
+    suspend fun finalizeWorkspaceImport(
+        candidateId: String,
+        displayName: String,
+        stagedRoot: File,
+        fileCount: Int,
+        totalBytes: Long,
+        fingerprint: String,
+        overwriteProjectId: String? = null
+    ): ProjectImportOutcome {
+        val existingProjects = repository.getAllProjects()
+        val duplicate = existingProjects.firstOrNull {
+            it.projectName.equals(displayName, ignoreCase = true) ||
+                File(it.projectRoot).let { dir -> dir.isDirectory && computeDirectoryFingerprint(dir) == fingerprint }
+        }
+
+        if (duplicate != null && overwriteProjectId != "*" && overwriteProjectId != duplicate.projectId) {
+            return ProjectImportOutcome.DuplicateConflict(
+                DuplicateImportConflict(
+                    existingProject = duplicate,
+                    incomingName = displayName,
+                    sourceFingerprint = fingerprint
+                )
+            )
+        }
+
+        val targetProjectId = if (duplicate != null && overwriteProjectId == duplicate.projectId) {
+            duplicate.projectId
+        } else {
+            candidateId
+        }
+
+        val destDir = if (duplicate != null && overwriteProjectId == duplicate.projectId) {
+            File(duplicate.projectRoot)
+        } else {
+            File(repository.workspacesDir, sanitizeFolderName(displayName, targetProjectId))
+        }
+
+        var backupDir: File? = null
+        if (destDir.exists()) {
+            backupDir = repository.createDirectoryBackup(targetProjectId, destDir)
+            destDir.deleteRecursively()
+        }
+
+        try {
+            destDir.mkdirs()
+            stagedRoot.copyRecursively(destDir, overwrite = true)
+            val now = System.currentTimeMillis()
+            val entity = ProjectEntity(
+                projectId = targetProjectId,
+                projectName = displayName,
+                projectRoot = destDir.absolutePath,
+                projectType = "PENDING_SCAN",
+                buildSystem = "PENDING_SCAN",
+                lastScannedAt = null,
+                lastBuiltAt = duplicate?.lastBuiltAt,
+                createdAt = duplicate?.createdAt ?: now,
+                updatedAt = now
+            )
+            repository.upsertProject(entity)
+            return ProjectImportOutcome.Imported(
+                ImportResult(
+                    project = entity,
+                    importedFileCount = fileCount,
+                    importedBytes = totalBytes,
+                    sourceFingerprint = fingerprint,
+                    backedUpWorkspacePath = backupDir?.absolutePath
+                )
+            )
+        } catch (e: Exception) {
+            if (backupDir != null && backupDir.exists()) {
+                destDir.deleteRecursively()
+                backupDir.copyRecursively(destDir, overwrite = true)
+            }
+            throw e
+        }
+    }
 
     suspend fun createNewAndroidGradleProject(
         appName: String,
@@ -391,6 +571,7 @@ class ProjectImporter(
             bytesCount += it.length()
         }
 
+        val fingerprint = computeDirectoryFingerprint(destDir)
         val now = System.currentTimeMillis()
         val entity = ProjectEntity(
             projectId = projectId,
@@ -404,7 +585,42 @@ class ProjectImporter(
             updatedAt = now
         )
         repository.upsertProject(entity)
-        ImportResult(entity, filesCount, bytesCount)
+        ImportResult(entity, filesCount, bytesCount, sourceFingerprint = fingerprint)
+    }
+
+    fun computeDirectoryFingerprint(rootDir: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val files = rootDir.walkTopDown()
+            .onEnter { it.name !in setOf(".git", ".gradle", "build", "node_modules") }
+            .filter { it.isFile }
+            .sortedBy { it.relativeTo(rootDir).path }
+            .take(500)
+            .toList()
+        for (file in files) {
+            val rel = file.relativeTo(rootDir).path
+            md.update(rel.toByteArray(Charsets.UTF_8))
+            md.update(file.length().toString().toByteArray(Charsets.UTF_8))
+            if (file.length() <= 64_000L) {
+                md.update(file.readBytes())
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun buildGitArchiveUrl(baseHttps: String, ref: String, refType: GitRefType): String = when {
+        baseHttps.endsWith(".zip") -> baseHttps
+        "github.com/" in baseHttps -> when (refType) {
+            GitRefType.BRANCH -> "$baseHttps/archive/refs/heads/$ref.zip"
+            GitRefType.TAG -> "$baseHttps/archive/refs/tags/$ref.zip"
+            GitRefType.COMMIT -> "$baseHttps/archive/$ref.zip"
+        }
+        "gitlab.com/" in baseHttps -> {
+            val repoName = baseHttps.substringAfterLast("/")
+            "$baseHttps/-/archive/$ref/$repoName-$ref.zip"
+        }
+        else -> throw IllegalArgumentException(
+            "Provide a direct HTTPS .zip archive URL or a GitHub/GitLab HTTPS repository URL."
+        )
     }
 
     private fun detectWrappedProjectRoot(stagingDir: File): File {
@@ -456,5 +672,10 @@ class ProjectImporter(
             }
         }
         return null
+    }
+
+    companion object {
+        const val MAX_SAF_FILES = 50_000
+        const val MAX_SAF_BYTES = 2L * 1024L * 1024L * 1024L
     }
 }

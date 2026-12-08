@@ -25,7 +25,7 @@ object BuildErrorClassifier {
 
         fun addReport(
             cat: ErrorCategory,
-            excerpt: String,
+            matchedLines: List<String>,
             explanation: String,
             confidence: Int,
             action: String,
@@ -34,14 +34,15 @@ object BuildErrorClassifier {
         ) {
             reports += BuildErrorReport(
                 category = cat,
-                originalLogExcerpt = excerpt.take(400),
+                originalLogExcerpt = matchedLines.joinToString("\n").take(400),
                 relevantFile = matchedFile,
                 lineNumber = matchedLine,
                 explanation = explanation,
                 confidencePercent = confidence,
                 recommendedAction = action,
                 requiredPermission = permission,
-                repairRisk = risk
+                repairRisk = risk,
+                citedLogLines = matchedLines
             )
         }
 
@@ -50,7 +51,7 @@ object BuildErrorClassifier {
         if ("selinux" in lower || "no executable 'java'" in lower || "permission denied" in lower && "exec" in lower || "ld-linux" in lower) {
             addReport(
                 cat = ErrorCategory.RUNTIME_EXECUTION_RESTRICTION,
-                excerpt = findMatchingLines(logs, listOf("selinux", "java", "exec", "permission denied", "ld-linux")),
+                matchedLines = findCitedLines(logs, listOf("selinux", "java", "exec", "permission denied", "ld-linux")),
                 explanation = "Android OS runtime restrictions (SELinux W^X or Bionic libc mismatch) prevented executing a compiler binary directly in app storage.",
                 confidence = 95,
                 action = "Inspect Device Diagnostics in Toolchain Manager or run with a Bionic-compatible toolchain.",
@@ -62,7 +63,7 @@ object BuildErrorClassifier {
         if ("sdk location not found" in lower || "android_home" in lower || "failed to find target with hash string" in lower || "failed to find build tools" in lower) {
             addReport(
                 cat = ErrorCategory.MISSING_SDK,
-                excerpt = findMatchingLines(logs, listOf("sdk", "android_home", "target with hash", "build tools")),
+                matchedLines = findCitedLines(logs, listOf("sdk", "android_home", "target with hash", "build tools")),
                 explanation = "Required Android SDK Platform or Build-Tools could not be located by Gradle.",
                 confidence = 94,
                 action = "Install the required Android SDK Platform / Build-Tools in Toolchain Manager or verify compileSdk alignment.",
@@ -74,7 +75,7 @@ object BuildErrorClassifier {
         if ("unsupported class file major version" in lower || "java_home" in lower || "jvm toolchain" in lower || "requires java" in lower) {
             addReport(
                 cat = ErrorCategory.MISSING_JDK,
-                excerpt = findMatchingLines(logs, listOf("major version", "java_home", "jvm", "java")),
+                matchedLines = findCitedLines(logs, listOf("major version", "java_home", "jvm", "java")),
                 explanation = "The configured JDK version does not match the version required by Gradle/AGP or project sourceCompatibility.",
                 confidence = 92,
                 action = "Align JDK version (17 or 21) in Toolchain Manager or project jvmTarget.",
@@ -86,7 +87,7 @@ object BuildErrorClassifier {
         if ("minimum supported gradle version" in lower || "deprecated gradle features" in lower && "error" in lower) {
             addReport(
                 cat = ErrorCategory.GRADLE_COMPATIBILITY,
-                excerpt = findMatchingLines(logs, listOf("minimum supported gradle", "gradle version")),
+                matchedLines = findCitedLines(logs, listOf("minimum supported gradle", "gradle version")),
                 explanation = "The Android Gradle Plugin requires a newer Gradle distribution in gradle-wrapper.properties.",
                 confidence = 96,
                 action = "Update distributionUrl in gradle/wrapper/gradle-wrapper.properties to a compatible Gradle version.",
@@ -98,7 +99,7 @@ object BuildErrorClassifier {
         if ("could not resolve all files" in lower || "could not find " in lower || "failed to resolve:" in lower) {
             addReport(
                 cat = ErrorCategory.DEPENDENCY_RESOLUTION,
-                excerpt = findMatchingLines(logs, listOf("could not resolve", "could not find", "failed to resolve")),
+                matchedLines = findCitedLines(logs, listOf("could not resolve", "could not find", "failed to resolve")),
                 explanation = "Gradle failed to resolve one or more Maven dependencies or plugin artifacts.",
                 confidence = 90,
                 action = "Verify repository declarations (google(), mavenCentral()) and dependency coordinates.",
@@ -110,7 +111,7 @@ object BuildErrorClassifier {
         if ("unknownhostexception" in lower || "timed out" in lower || "connection refused" in lower || "sslhandshakeexception" in lower) {
             addReport(
                 cat = ErrorCategory.NETWORK,
-                excerpt = findMatchingLines(logs, listOf("unknownhost", "timed out", "connection", "ssl")),
+                matchedLines = findCitedLines(logs, listOf("unknownhost", "timed out", "connection", "ssl")),
                 explanation = "Network failure prevented downloading Gradle distributions or Maven dependencies.",
                 confidence = 91,
                 action = "Check network connectivity or retry with offline cache if dependencies were previously downloaded.",
@@ -122,7 +123,7 @@ object BuildErrorClassifier {
         if ("e: " in lower || "unresolved reference" in lower || "type mismatch" in lower) {
             addReport(
                 cat = ErrorCategory.KOTLIN_COMPILATION,
-                excerpt = findMatchingLines(logs, listOf("e: ", "unresolved reference", "type mismatch")),
+                matchedLines = findCitedLines(logs, listOf("e: ", "unresolved reference", "type mismatch")),
                 explanation = "Kotlin compiler reported syntax or type errors in project source files.",
                 confidence = 93,
                 action = "Review the reported Kotlin file and line number, or run AI Error Analysis for a patch suggestion.",
@@ -134,7 +135,7 @@ object BuildErrorClassifier {
         if ("aapt" in lower || "resource linking failed" in lower || "error: resource" in lower) {
             addReport(
                 cat = ErrorCategory.RESOURCE,
-                excerpt = findMatchingLines(logs, listOf("aapt", "resource linking", "error: resource")),
+                matchedLines = findCitedLines(logs, listOf("aapt", "resource linking", "error: resource")),
                 explanation = "Android resource compiler (AAPT2) failed while linking XML resources or drawables.",
                 confidence = 90,
                 action = "Check XML attribute names, missing drawable/string references, and namespace declarations.",
@@ -146,7 +147,7 @@ object BuildErrorClassifier {
         if ("outofmemoryerror" in lower || "exit code 137" in lower || "gc overhead limit" in lower) {
             addReport(
                 cat = ErrorCategory.MEMORY,
-                excerpt = findMatchingLines(logs, listOf("outofmemory", "137", "gc overhead", "heap space")),
+                matchedLines = findCitedLines(logs, listOf("outofmemory", "137", "gc overhead", "heap space")),
                 explanation = "JVM or native compiler exceeded available device memory (or Android LMKD terminated the build process).",
                 confidence = 94,
                 action = "Lower org.gradle.jvmargs heap size (e.g., -Xmx768m) and limit --max-workers=1 in gradle.properties.",
@@ -158,7 +159,7 @@ object BuildErrorClassifier {
         if ("no space left on device" in lower || "insufficient storage" in lower) {
             addReport(
                 cat = ErrorCategory.STORAGE,
-                excerpt = findMatchingLines(logs, listOf("no space", "storage")),
+                matchedLines = findCitedLines(logs, listOf("no space", "storage")),
                 explanation = "Device internal storage filled up during dependency extraction or build output generation.",
                 confidence = 96,
                 action = "Clear unused workspaces or cached downloads in Settings / Toolchain Manager.",
@@ -170,7 +171,7 @@ object BuildErrorClassifier {
         if ("keystore" in lower || "signingconfig" in lower || "apksigner" in lower) {
             addReport(
                 cat = ErrorCategory.SIGNING,
-                excerpt = findMatchingLines(logs, listOf("keystore", "signing", "apksigner")),
+                matchedLines = findCitedLines(logs, listOf("keystore", "signing", "apksigner")),
                 explanation = "APK signing failed due to missing keystore, invalid alias, or incorrect credentials.",
                 confidence = 88,
                 action = "Select or import a valid keystore in Signing Manager and verify credentials.",
@@ -180,9 +181,17 @@ object BuildErrorClassifier {
         }
 
         if (reports.isEmpty()) {
+            val tailCited = if (logs.isEmpty()) {
+                listOfNotNull(errorSummary?.let { "Summary: $it" })
+            } else {
+                val startIdx = (logs.size - 8).coerceAtLeast(0)
+                logs.subList(startIdx, logs.size).mapIndexed { offset, line ->
+                    "Line ${startIdx + offset + 1}: $line"
+                }
+            }
             addReport(
                 cat = ErrorCategory.UNKNOWN,
-                excerpt = (logs.takeLast(8) + listOfNotNull(errorSummary)).joinToString("\n"),
+                matchedLines = tailCited,
                 explanation = "Build failed with an unrecognized diagnostic pattern.",
                 confidence = 40,
                 action = "Inspect the full build log or run Gemini AI Error Analysis to diagnose the root cause.",
@@ -282,11 +291,15 @@ object BuildErrorClassifier {
         return proposals
     }
 
-    private fun findMatchingLines(logs: List<String>, keywords: List<String>): String {
-        val matched = logs.filter { line ->
+    private fun findCitedLines(logs: List<String>, keywords: List<String>): List<String> {
+        val matched = logs.mapIndexedNotNull { idx, line ->
             val l = line.lowercase()
-            keywords.any { it in l }
+            if (keywords.any { it in l }) "Line ${idx + 1}: $line" else null
         }
-        return (if (matched.isNotEmpty()) matched.take(5) else logs.takeLast(5)).joinToString("\n")
+        if (matched.isNotEmpty()) return matched.take(5)
+        val startIdx = (logs.size - 5).coerceAtLeast(0)
+        return logs.subList(startIdx, logs.size).mapIndexed { offset, line ->
+            "Line ${startIdx + offset + 1}: $line"
+        }
     }
 }

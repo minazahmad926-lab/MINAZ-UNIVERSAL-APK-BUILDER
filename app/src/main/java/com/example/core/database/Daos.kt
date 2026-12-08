@@ -14,6 +14,9 @@ interface ProjectDao {
     @Query("SELECT * FROM projects WHERE projectId = :projectId")
     fun observeProject(projectId: String): Flow<ProjectEntity?>
 
+    @Query("SELECT * FROM projects ORDER BY updatedAt DESC")
+    suspend fun getAllProjects(): List<ProjectEntity>
+
     @Query("SELECT * FROM projects WHERE projectId = :projectId")
     suspend fun getProject(projectId: String): ProjectEntity?
 
@@ -59,6 +62,9 @@ interface DownloadDao {
     @Query("SELECT * FROM downloads WHERE downloadId = :downloadId")
     suspend fun getDownload(downloadId: String): DownloadEntity?
 
+    @Query("SELECT * FROM downloads WHERE status = 'DOWNLOADING'")
+    suspend fun getActiveDownloads(): List<DownloadEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertDownload(download: DownloadEntity)
 
@@ -79,6 +85,12 @@ interface BuildDao {
 
     @Query("SELECT * FROM builds WHERE buildId = :buildId")
     suspend fun getBuild(buildId: String): BuildEntity?
+
+    @Query("SELECT * FROM builds WHERE projectId = :projectId AND buildVariant = :variant AND buildStatus = 'SUCCEEDED' AND endTime IS NOT NULL ORDER BY endTime DESC LIMIT 1")
+    suspend fun getLatestSucceededBuild(projectId: String, variant: String): BuildEntity?
+
+    @Query("SELECT * FROM builds WHERE buildStatus IN ('CREATED', 'VALIDATING', 'READY', 'BUILDING', 'VALIDATING_ARTIFACT', 'CANCELLING')")
+    suspend fun getInterruptedBuilds(): List<BuildEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertBuild(build: BuildEntity)

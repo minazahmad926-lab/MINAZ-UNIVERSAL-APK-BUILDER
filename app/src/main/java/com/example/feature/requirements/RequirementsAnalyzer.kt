@@ -7,12 +7,14 @@ import com.example.core.domain.ProjectScanReport
 import com.example.core.domain.ProjectType
 import com.example.core.domain.RequirementItem
 import com.example.core.domain.RequirementStatus
+import com.example.engine.BuildAdapterRegistry
+import com.example.toolchain.ToolchainCompatibilityResolver
 import java.io.File
 
 /**
  * Computes exact project requirements and validates version compatibility
  * against AGP/Gradle/JDK/Kotlin rules and installed toolchains on disk.
- * Never guesses unknown values as confirmed requirements.
+ * Never guesses unknown values or falsely marks blocked host SDKs as ready.
  */
 class RequirementsAnalyzer {
 
@@ -37,17 +39,24 @@ class RequirementsAnalyzer {
                 ?: candidates.firstOrNull()
         }
 
-        // 1. JDK Requirement
+        // 1. JDK Requirement (using exact AGP compatibility matrix)
         val derivedJdk = deriveRequiredJdk(scan.agpVersion, scan.javaVersion)
-        val installedJdk = findInstalled("JDK", derivedJdk)
+        val reqJdkMajor = derivedJdk.toIntOrNull()
+        val maxJdkMajor = ToolchainCompatibilityResolver.resolveForAgp(scan.agpVersion)?.maxJdkMajor ?: 25
+        val installedJdk = if (reqJdkMajor != null) {
+            ToolchainCompatibilityResolver.findCompatibleJdk(installedToolchains, reqJdkMajor, maxJdkMajor)
+                ?: findInstalled("JDK", derivedJdk)
+        } else {
+            findInstalled("JDK", derivedJdk)
+        }
         val jdkStatus = when {
             derivedJdk == "Unknown" -> RequirementStatus.UNKNOWN
             installedJdk == null -> RequirementStatus.MISSING
-            isJdkCompatible(installedJdk.componentVersion, derivedJdk) -> RequirementStatus.ALREADY_INSTALLED
+            isJdkCompatible(installedJdk.componentVersion, derivedJdk, maxJdkMajor) -> RequirementStatus.ALREADY_INSTALLED
             else -> RequirementStatus.INCOMPATIBLE
         }
         if (jdkStatus == RequirementStatus.INCOMPATIBLE) {
-            warnings += "Installed JDK ${installedJdk?.componentVersion} does not satisfy required JDK $derivedJdk."
+            warnings += "Installed JDK ${installedJdk?.componentVersion} does not satisfy required JDK $derivedJdk (max $maxJdkMajor)."
         }
         items += RequirementItem(
             componentName = "Java Development Kit (JDK)",
@@ -64,16 +73,17 @@ class RequirementsAnalyzer {
             else "Derived from AGP ${scan.agpVersion ?: "n/a"} and Java target ${scan.javaVersion ?: "n/a"}."
         )
 
-        // 2. Gradle Requirement
+        // 2. Gradle Requirement (exact wrapper & AGP resolution)
         if (scan.buildSystem == BuildSystem.GRADLE ||
             scan.buildSystem == BuildSystem.FLUTTER_GRADLE ||
             scan.buildSystem == BuildSystem.REACT_NATIVE_GRADLE
         ) {
             val reqGradle = scan.gradleVersion ?: "Unknown"
-            val installedGradle = findInstalled("GRADLE", scan.gradleVersion)
-            val agpMinGradle = minGradleForAgp(scan.agpVersion)
+            val installedGradle = ToolchainCompatibilityResolver.findExactOrCompatibleGradle(installedToolchains, scan.gradleVersion)
+            val agpConstraint = ToolchainCompatibilityResolver.resolveForAgp(scan.agpVersion)
+            val agpMinGradle = agpConstraint?.minGradle
             val gradleIncompatible = reqGradle != "Unknown" && agpMinGradle != null &&
-                compareSemVer(reqGradle, agpMinGradle) < 0
+                ToolchainCompatibilityResolver.compareSemVer(reqGradle, agpMinGradle) < 0
 
             val gradleStatus = when {
                 reqGradle == "Unknown" -> RequirementStatus.UNKNOWN
@@ -90,16 +100,15 @@ class RequirementsAnalyzer {
                 installedVersion = installedGradle?.componentVersion,
                 status = gradleStatus,
                 isMandatory = true,
-                estimatedDownloadMb = 130,
-                estimatedStorageMb = 260,
+                estimatedDownloadMb = 135,
+                estimatedStorageMb = 280,
                 architecture = "noarch (JVM)",
                 source = "services.gradle.org",
                 license = "Apache-2.0",
                 notes = if (reqGradle == "Unknown") "gradle-wrapper.properties not found or missing distributionUrl."
-                else "Specified by gradle-wrapper.properties."
+                else "Exact distribution from gradle-wrapper.properties."
             )
 
-            // 3. Android Gradle Plugin (declaration check)
             items += RequirementItem(
                 componentName = "Android Gradle Plugin (AGP)",
                 requiredVersion = scan.agpVersion ?: "Unknown",
@@ -115,7 +124,7 @@ class RequirementsAnalyzer {
             )
         }
 
-        // 4. Android SDK Platform
+        // 3. Android SDK Platform
         val reqSdk = scan.compileSdk ?: "Unknown"
         val installedPlatform = findInstalled("ANDROID_PLATFORM", scan.compileSdk)
         items += RequirementItem(
@@ -136,7 +145,7 @@ class RequirementsAnalyzer {
             notes = "Required compileSdk=${scan.compileSdk ?: "Unknown"}, targetSdk=${scan.targetSdk ?: "Unknown"}."
         )
 
-        // 5. Android SDK Build-Tools
+        // 4. Android SDK Build-Tools
         val reqBuildTools = scan.buildToolsVersion ?: defaultBuildToolsForCompileSdk(scan.compileSdk) ?: "Unknown"
         val installedBuildTools = findInstalled("BUILD_TOOLS", reqBuildTools)
         items += RequirementItem(
@@ -157,58 +166,64 @@ class RequirementsAnalyzer {
             notes = "Upstream Google Build-Tools ship x86_64 binaries; ARM64 Bionic build-tools required on mobile."
         )
 
-        // 6. NDK / CMake if native
+        // 5. Native NDK / CMake (honestly flagged UNSUPPORTED without ARM64 host NDK)
         if (scan.ndkVersion != null || scan.cmakeVersion != null || scan.modules.any { it.hasNativeBuild }) {
             val reqNdk = scan.ndkVersion ?: "Unknown"
             val installedNdk = findInstalled("NDK", scan.ndkVersion)
+            val hasHostCmake = BuildAdapterRegistry.findBinaryInPath("cmake") != null
             items += RequirementItem(
-                componentName = "Android NDK",
+                componentName = "Android NDK & CMake",
                 requiredVersion = reqNdk,
                 installedVersion = installedNdk?.componentVersion,
-                status = if (installedNdk != null) RequirementStatus.ALREADY_INSTALLED else RequirementStatus.UNSUPPORTED,
+                status = if (installedNdk != null && hasHostCmake) RequirementStatus.ALREADY_INSTALLED else RequirementStatus.UNSUPPORTED,
                 isMandatory = true,
                 estimatedDownloadMb = 620,
                 estimatedStorageMb = 1800,
                 architecture = "arm64-v8a",
                 source = "dl.google.com/android/repository",
                 license = "Apache-2.0 / NDK Notices",
-                notes = "Upstream NDK host tools are x86_64; native compilation requires ARM64 Bionic NDK toolchain."
+                notes = "Upstream Google NDK/CMake only publish x86_64 host binaries; requires desktop/CI build or custom ARM64 Bionic NDK."
             )
-            risks += "Project contains native C/C++ code requiring ARM64-hosted NDK/CMake."
+            risks += "Project contains native C/C++ code; blocked on stock ARM64 Android unless custom ARM64 Bionic NDK/CMake is installed."
         }
 
-        // 7. Flutter / React Native / Unity specific
+        // 6. Flutter / React Native / Unity honest status (never fake as ready)
         if (ProjectType.FLUTTER in scan.detectedTypes) {
-            val installedFlutter = findInstalled("FLUTTER", null)
+            val hasFlutter = BuildAdapterRegistry.findBinaryInPath("flutter") != null
             items += RequirementItem(
-                componentName = "Flutter & Dart SDK",
+                componentName = "Flutter & Dart SDK (ARM64 Host)",
                 requiredVersion = scan.flutterSdkConstraint ?: "Unknown",
-                installedVersion = installedFlutter?.componentVersion,
-                status = if (installedFlutter != null) RequirementStatus.ALREADY_INSTALLED else RequirementStatus.MISSING,
+                installedVersion = if (hasFlutter) "PATH" else null,
+                status = if (hasFlutter) RequirementStatus.ALREADY_INSTALLED else RequirementStatus.UNSUPPORTED,
                 isMandatory = true,
-                estimatedDownloadMb = 480,
+                estimatedDownloadMb = 0,
                 estimatedStorageMb = 1400,
-                architecture = "arm64-v8a",
-                source = "storage.googleapis.com/flutter_infra_release",
+                architecture = "arm64-v8a Host",
+                source = "flutter.dev (Desktop/ARM64 Host)",
                 license = "BSD-3-Clause",
-                notes = "Requires ARM64 Bionic-compatible Dart/Flutter SDK."
+                notes = "No executable ARM64 Bionic Flutter AOT SDK exists for unrooted Android; compile on desktop or CI."
             )
         }
 
         if (ProjectType.REACT_NATIVE in scan.detectedTypes) {
-            val installedNode = findInstalled("NODEJS", null)
+            val hasNode = BuildAdapterRegistry.findBinaryInPath("node") != null
+            val hasPrebundle = File(scan.projectRoot, "android/app/src/main/assets/index.android.bundle").isFile
             items += RequirementItem(
-                componentName = "Node.js Runtime & Metro Bundler",
+                componentName = "Node.js & Metro JS Bundle",
                 requiredVersion = scan.nodeVersionConstraint ?: ">=18",
-                installedVersion = installedNode?.componentVersion,
-                status = if (installedNode != null) RequirementStatus.ALREADY_INSTALLED else RequirementStatus.MISSING,
+                installedVersion = when {
+                    hasNode -> "PATH"
+                    hasPrebundle -> "Pre-bundled assets"
+                    else -> null
+                },
+                status = if (hasNode || hasPrebundle) RequirementStatus.ALREADY_INSTALLED else RequirementStatus.UNSUPPORTED,
                 isMandatory = true,
-                estimatedDownloadMb = 42,
+                estimatedDownloadMb = 0,
                 estimatedStorageMb = 140,
-                architecture = "arm64-v8a",
+                architecture = "arm64-v8a Host",
                 source = "nodejs.org",
                 license = "MIT",
-                notes = "Needed to bundle JS assets before Android Gradle packaging."
+                notes = "Generate android/app/src/main/assets/index.android.bundle on desktop before packaging on mobile."
             )
         }
 
@@ -266,41 +281,15 @@ class RequirementsAnalyzer {
 
     private fun deriveRequiredJdk(agp: String?, javaVer: String?): String {
         val parsedJava = javaVer?.toIntOrNull()
-        val agpMajor = agp?.substringBefore(".")?.toIntOrNull()
-        val agpMinor = agp?.split(".")?.getOrNull(1)?.toIntOrNull() ?: 0
-        val minForAgp = when {
-            agpMajor == null -> null
-            agpMajor >= 8 -> 17
-            agpMajor == 7 && agpMinor >= 3 -> 17
-            agpMajor == 7 -> 11
-            else -> 11
-        }
-        val effective = listOfNotNull(parsedJava, minForAgp).maxOrNull()
+        val agpMin = ToolchainCompatibilityResolver.resolveForAgp(agp)?.minJdkMajor
+        val effective = listOfNotNull(parsedJava, agpMin).maxOrNull()
         return effective?.toString() ?: "Unknown"
     }
 
-    private fun isJdkCompatible(installed: String, required: String): Boolean {
-        val instMajor = installed.substringBefore(".").toIntOrNull() ?: return false
-        val reqMajor = required.substringBefore(".").toIntOrNull() ?: return true
-        return instMajor >= reqMajor
-    }
-
-    private fun minGradleForAgp(agp: String?): String? {
-        if (agp.isNullOrBlank()) return null
-        val parts = agp.split(".")
-        val major = parts.getOrNull(0)?.toIntOrNull() ?: return null
-        val minor = parts.getOrNull(1)?.toIntOrNull() ?: 0
-        return when {
-            major >= 9 -> "9.0"
-            major == 8 && minor >= 9 -> "8.11"
-            major == 8 && minor >= 7 -> "8.9"
-            major == 8 && minor >= 5 -> "8.7"
-            major == 8 && minor >= 2 -> "8.2"
-            major == 8 -> "8.0"
-            major == 7 && minor >= 4 -> "7.5"
-            major == 7 -> "7.0"
-            else -> "6.7"
-        }
+    private fun isJdkCompatible(installed: String, required: String, maxMajor: Int): Boolean {
+        val instMajor = installed.substringBefore(".").substringBefore("+").toIntOrNull() ?: return false
+        val reqMajor = required.substringBefore(".").substringBefore("+").toIntOrNull() ?: return true
+        return instMajor in reqMajor..maxMajor
     }
 
     private fun defaultBuildToolsForCompileSdk(compileSdk: String?): String? {
@@ -312,17 +301,5 @@ class RequirementsAnalyzer {
             sdk == 33 -> "33.0.2"
             else -> "$sdk.0.0"
         }
-    }
-
-    private fun compareSemVer(a: String, b: String): Int {
-        val ap = a.split(".").mapNotNull { it.toIntOrNull() }
-        val bp = b.split(".").mapNotNull { it.toIntOrNull() }
-        val len = maxOf(ap.size, bp.size)
-        for (i in 0 until len) {
-            val av = ap.getOrElse(i) { 0 }
-            val bv = bp.getOrElse(i) { 0 }
-            if (av != bv) return av.compareTo(bv)
-        }
-        return 0
     }
 }

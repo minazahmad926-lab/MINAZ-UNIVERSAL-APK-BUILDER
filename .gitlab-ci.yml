@@ -35,7 +35,7 @@ build_apk:
       fi
     - chmod +x gradlew
   script:
-    - ./gradlew :app:testDebugUnitTest assembleDebug --no-daemon --max-workers=2 -Dorg.gradle.jvmargs="-Xmx2560m -Dfile.encoding=UTF-8" --stacktrace
+    - ./gradlew :app:lintDebug :app:testDebugUnitTest assembleDebug --no-daemon --max-workers=2 -Dorg.gradle.jvmargs="-Xmx2560m -Dfile.encoding=UTF-8" --stacktrace
   artifacts:
     name: "minaz-builder-debug-apk"
     when: on_success

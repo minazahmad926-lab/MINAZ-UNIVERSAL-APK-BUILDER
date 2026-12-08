@@ -23,12 +23,17 @@ import com.example.core.domain.KeystoreInfo
 import com.example.core.domain.ProjectScanReport
 import com.example.core.domain.RepairProposal
 import com.example.core.domain.ToolchainManifestItem
+import com.example.core.security.SecretRedactor
 import com.example.engine.LiveBuildStatus
 import com.example.feature.apkdelivery.ApkDeliveryManager
 import com.example.feature.apkdelivery.ApkValidator
 import com.example.feature.erroranalysis.AppliedPatchRecord
 import com.example.feature.erroranalysis.BuildErrorClassifier
 import com.example.feature.erroranalysis.SafePatchManager
+import com.example.feature.projectimport.ActiveImportProgress
+import com.example.feature.projectimport.DuplicateImportConflict
+import com.example.feature.projectimport.GitRefType
+import com.example.feature.projectimport.ProjectImportOutcome
 import com.example.platform.BuildExecutionService
 import com.example.toolchain.ActiveDownloadProgress
 import kotlinx.coroutines.CancellationException
@@ -44,10 +49,32 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
+
+sealed interface PendingImportSource {
+    data class Zip(val uri: Uri) : PendingImportSource
+    data class Folder(val treeUri: Uri) : PendingImportSource
+    data class Git(val url: String, val ref: String, val refType: GitRefType) : PendingImportSource
+}
+
+data class PendingDuplicateImportUi(
+    val conflict: DuplicateImportConflict,
+    val source: PendingImportSource
+)
+
+data class DiskCleanupPreview(
+    val workspacesMb: Long,
+    val toolchainsMb: Long,
+    val apksMb: Long,
+    val downloadCacheMb: Long,
+    val backupsMb: Long
+) {
+    val totalMb: Long get() = workspacesMb + toolchainsMb + apksMb + downloadCacheMb + backupsMb
+}
 
 class MinazViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -72,6 +99,9 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
 
     val activeDownloadProgress: StateFlow<Map<String, ActiveDownloadProgress>> =
         container.toolchainManager.activeProgress
+
+    val activeImportProgress: StateFlow<ActiveImportProgress?> =
+        container.projectImporter.activeImportProgress
 
     val liveBuildStatus: StateFlow<LiveBuildStatus> =
         container.buildOrchestrator.liveStatus
@@ -128,6 +158,21 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
     private val _themeMode = MutableStateFlow("system")
     val themeMode: StateFlow<String> = _themeMode.asStateFlow()
 
+    private val _optInTelemetry = MutableStateFlow(false)
+    val optInTelemetry: StateFlow<Boolean> = _optInTelemetry.asStateFlow()
+
+    private val _includeLintTask = MutableStateFlow(false)
+    val includeLintTask: StateFlow<Boolean> = _includeLintTask.asStateFlow()
+
+    private val _approvedScriptHashes = MutableStateFlow<Set<String>>(emptySet())
+    val approvedScriptHashes: StateFlow<Set<String>> = _approvedScriptHashes.asStateFlow()
+
+    private val _pendingDuplicateImport = MutableStateFlow<PendingDuplicateImportUi?>(null)
+    val pendingDuplicateImport: StateFlow<PendingDuplicateImportUi?> = _pendingDuplicateImport.asStateFlow()
+
+    private val _diskCleanupPreview = MutableStateFlow<DiskCleanupPreview?>(null)
+    val diskCleanupPreview: StateFlow<DiskCleanupPreview?> = _diskCleanupPreview.asStateFlow()
+
     private val _projectFiles = MutableStateFlow<List<String>>(emptyList())
     val projectFiles: StateFlow<List<String>> = _projectFiles.asStateFlow()
 
@@ -145,9 +190,21 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
     init {
         refreshDeviceCapabilities()
         refreshKeystoreFiles()
+        refreshDiskCleanupPreview()
         viewModelScope.launch {
-            container.toolchainManager.syncDiskInventory()
+            val (reconciledBuilds, pausedDls) = repo.reconcileInterruptedOperations()
+            val reconciledTools = container.toolchainManager.syncDiskInventory()
             _themeMode.value = repo.getSetting("theme_mode") ?: "system"
+            _optInTelemetry.value = repo.getSetting("opt_in_telemetry") == "true"
+            _approvedScriptHashes.value = repo.getSetting("approved_script_hashes")
+                ?.split(",")?.map { it.trim() }?.filter { it.isNotBlank() }?.toSet()
+                ?: emptySet()
+
+            if (reconciledBuilds > 0 || pausedDls > 0 || reconciledTools > 0) {
+                emitMessage(
+                    "Crash recovery: reconciled $reconciledBuilds stale build(s), $pausedDls paused download(s), and $reconciledTools missing toolchain(s)."
+                )
+            }
         }
     }
 
@@ -160,6 +217,29 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repo.setSetting("theme_mode", mode) }
     }
 
+    fun setOptInTelemetry(enabled: Boolean) {
+        _optInTelemetry.value = enabled
+        viewModelScope.launch { repo.setSetting("opt_in_telemetry", enabled.toString()) }
+        emitMessage(
+            if (enabled) "Local diagnostic telemetry opt-in enabled." else "Diagnostic telemetry disabled."
+        )
+    }
+
+    fun setIncludeLintTask(enabled: Boolean) {
+        _includeLintTask.value = enabled
+        val variant = _activeBuildPlan.value?.buildVariant ?: "Debug"
+        prepareBuildPlan(variant)
+    }
+
+    fun approveScriptHash(projectHash: String) {
+        if (projectHash.isBlank()) return
+        val updated = _approvedScriptHashes.value + projectHash
+        _approvedScriptHashes.value = updated
+        viewModelScope.launch {
+            repo.setSetting("approved_script_hashes", updated.joinToString(","))
+        }
+    }
+
     fun refreshDeviceCapabilities() {
         viewModelScope.launch(Dispatchers.IO) {
             val installed = repo.getAllToolchains()
@@ -167,8 +247,41 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun syncToolchainIntegrity() {
+        viewModelScope.launch {
+            val reconciled = container.toolchainManager.syncDiskInventory()
+            refreshAfterToolchainMutation()
+            refreshDiskCleanupPreview()
+            emitMessage(
+                if (reconciled == 0) "All installed toolchains passed disk integrity recheck."
+                else "Flagged $reconciled toolchain(s) with missing or modified binaries on disk."
+            )
+        }
+    }
+
     fun refreshKeystoreFiles() {
         _keystoreFiles.value = container.signingManager.listSavedKeystoreFiles()
+    }
+
+    fun refreshDiskCleanupPreview() {
+        viewModelScope.launch(Dispatchers.IO) {
+            fun dirMb(dir: File): Long {
+                if (!dir.exists()) return 0L
+                val bytes = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                return bytes / (1024L * 1024L)
+            }
+            val stageBytes = app.cacheDir.listFiles()
+                ?.filter { it.name.startsWith("import_stage_") || it.name.startsWith("git_") || it.name.startsWith("folder_stage_") }
+                ?.sumOf { f -> f.walkTopDown().filter { it.isFile }.sumOf { it.length() } } ?: 0L
+            val dlCacheMb = dirMb(File(app.filesDir, "download_cache")) + (stageBytes / (1024L * 1024L))
+            _diskCleanupPreview.value = DiskCleanupPreview(
+                workspacesMb = dirMb(repo.workspacesDir),
+                toolchainsMb = dirMb(repo.toolchainsDir),
+                apksMb = dirMb(repo.apksDir),
+                downloadCacheMb = dlCacheMb,
+                backupsMb = dirMb(repo.backupsDir)
+            )
+        }
     }
 
     fun selectProject(project: ProjectEntity) {
@@ -176,14 +289,46 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
         scanProject(project)
     }
 
-    fun importZipUri(uri: Uri) {
+    fun cancelActiveImport() {
+        container.projectImporter.cancelActiveImport()
+        emitMessage("Import cancelled.")
+    }
+
+    fun dismissDuplicateConflict() {
+        _pendingDuplicateImport.value = null
+    }
+
+    fun confirmDuplicateOverwrite() {
+        val pending = _pendingDuplicateImport.value ?: return
+        _pendingDuplicateImport.value = null
+        val targetId = pending.conflict.existingProject.projectId
+        when (val src = pending.source) {
+            is PendingImportSource.Zip -> importZipUri(src.uri, overwriteProjectId = targetId)
+            is PendingImportSource.Folder -> importFolderTreeUri(src.treeUri, overwriteProjectId = targetId)
+            is PendingImportSource.Git -> importGitUrl(src.url, src.ref, src.refType, overwriteProjectId = targetId)
+        }
+    }
+
+    fun importZipUri(uri: Uri, overwriteProjectId: String? = null) {
         viewModelScope.launch {
             _isBusy.value = true
             runCatching {
-                val res = container.projectImporter.importZipUri(uri)
-                _selectedProjectId.value = res.project.projectId
-                scanProjectInternal(res.project)
-                emitMessage("Imported ${res.project.projectName} (${res.importedFileCount} files).")
+                when (val outcome = container.projectImporter.importZipWithSafetyCheck(uri, overwriteProjectId)) {
+                    is ProjectImportOutcome.Imported -> {
+                        val res = outcome.result
+                        _selectedProjectId.value = res.project.projectId
+                        scanProjectInternal(res.project)
+                        refreshDiskCleanupPreview()
+                        val backupNote = if (res.backedUpWorkspacePath != null) " (prior workspace backed up)" else ""
+                        emitMessage("Imported ${res.project.projectName} (${res.importedFileCount} files)$backupNote.")
+                    }
+                    is ProjectImportOutcome.DuplicateConflict -> {
+                        _pendingDuplicateImport.value = PendingDuplicateImportUi(
+                            conflict = outcome.conflict,
+                            source = PendingImportSource.Zip(uri)
+                        )
+                    }
+                }
             }.onFailure {
                 emitMessage("ZIP import failed: ${it.message}")
             }
@@ -191,14 +336,25 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun importFolderTreeUri(treeUri: Uri) {
+    fun importFolderTreeUri(treeUri: Uri, overwriteProjectId: String? = null) {
         viewModelScope.launch {
             _isBusy.value = true
             runCatching {
-                val res = container.projectImporter.importFolderTreeUri(treeUri)
-                _selectedProjectId.value = res.project.projectId
-                scanProjectInternal(res.project)
-                emitMessage("Imported folder ${res.project.projectName} (${res.importedFileCount} files).")
+                when (val outcome = container.projectImporter.importFolderWithSafetyCheck(treeUri, overwriteProjectId)) {
+                    is ProjectImportOutcome.Imported -> {
+                        val res = outcome.result
+                        _selectedProjectId.value = res.project.projectId
+                        scanProjectInternal(res.project)
+                        refreshDiskCleanupPreview()
+                        emitMessage("Imported folder ${res.project.projectName} (${res.importedFileCount} files).")
+                    }
+                    is ProjectImportOutcome.DuplicateConflict -> {
+                        _pendingDuplicateImport.value = PendingDuplicateImportUi(
+                            conflict = outcome.conflict,
+                            source = PendingImportSource.Folder(treeUri)
+                        )
+                    }
+                }
             }.onFailure {
                 emitMessage("Folder import failed: ${it.message}")
             }
@@ -206,14 +362,30 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun importGitUrl(url: String, branch: String) {
+    fun importGitUrl(
+        url: String,
+        ref: String,
+        refType: GitRefType = GitRefType.BRANCH,
+        overwriteProjectId: String? = null
+    ) {
         viewModelScope.launch {
             _isBusy.value = true
             runCatching {
-                val res = container.projectImporter.importFromGitHttpsUrl(url, branch)
-                _selectedProjectId.value = res.project.projectId
-                scanProjectInternal(res.project)
-                emitMessage("Cloned ${res.project.projectName} (${res.importedFileCount} files).")
+                when (val outcome = container.projectImporter.importFromGitWithSafetyCheck(url, ref, refType, overwriteProjectId)) {
+                    is ProjectImportOutcome.Imported -> {
+                        val res = outcome.result
+                        _selectedProjectId.value = res.project.projectId
+                        scanProjectInternal(res.project)
+                        refreshDiskCleanupPreview()
+                        emitMessage("Cloned ${res.project.projectName} [${refType.label}: $ref] (${res.importedFileCount} files).")
+                    }
+                    is ProjectImportOutcome.DuplicateConflict -> {
+                        _pendingDuplicateImport.value = PendingDuplicateImportUi(
+                            conflict = outcome.conflict,
+                            source = PendingImportSource.Git(url, ref, refType)
+                        )
+                    }
+                }
             }.onFailure {
                 emitMessage("Git import failed: ${it.message}")
             }
@@ -228,6 +400,7 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
                 val res = container.projectImporter.createNewAndroidGradleProject(appName, packageName, useCompose, minSdk)
                 _selectedProjectId.value = res.project.projectId
                 scanProjectInternal(res.project)
+                refreshDiskCleanupPreview()
                 emitMessage("Created Android project ${res.project.projectName}.")
             }.onFailure {
                 emitMessage("Project creation failed: ${it.message}")
@@ -299,7 +472,8 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
             requirements = reqs,
             selectedVariant = defaultVariant,
             installedToolchains = installed,
-            capabilities = caps
+            capabilities = caps,
+            includeLintTask = _includeLintTask.value
         )
     }
 
@@ -315,6 +489,7 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
                 _projectFiles.value = emptyList()
                 _selectedFilePreview.value = null
             }
+            refreshDiskCleanupPreview()
             emitMessage("Project removed from workspace.")
         }
     }
@@ -331,7 +506,8 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
                 requirements = reqs,
                 selectedVariant = variant,
                 installedToolchains = installed,
-                capabilities = caps
+                capabilities = caps,
+                includeLintTask = _includeLintTask.value
             )
         }
     }
@@ -345,6 +521,7 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
             result.onSuccess { entity ->
                 emitMessage("Installed ${entity.componentName} ${entity.componentVersion} (${entity.verificationStatus}).")
                 refreshAfterToolchainMutation()
+                refreshDiskCleanupPreview()
             }.onFailure { err ->
                 emitMessage("Toolchain installation failed: ${err.message}")
             }
@@ -359,10 +536,12 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
             BuildExecutionService.start(app, "Downloading Required Tools", "0/${items.size} toolchains")
             try {
                 for ((index, item) in items.withIndex()) {
+                    val pct = ((index * 100) / items.size).coerceIn(0, 99)
                     BuildExecutionService.start(
                         app,
                         "Downloading Required Tools (${index + 1}/${items.size})",
-                        "${item.componentName} ${item.version}"
+                        "${item.componentName} ${item.version}",
+                        progress = pct
                     )
                     val result = container.toolchainManager.downloadAndInstall(item)
                     if (result.isSuccess) {
@@ -376,6 +555,7 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
                 BuildExecutionService.stop(app)
             }
             refreshAfterToolchainMutation()
+            refreshDiskCleanupPreview()
             if (failedItem == null) {
                 emitMessage("Downloaded and verified all $installedCount required toolchain(s).")
             } else {
@@ -383,6 +563,20 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
                 emitMessage(
                     "Installed $installedCount/${items.size} tool(s). Stopped at ${item.componentName}: ${err.message}"
                 )
+            }
+        }
+    }
+
+    fun importLocalToolchainUri(uri: Uri, componentType: String = "JDK", versionLabel: String = "bionic-17") {
+        viewModelScope.launch {
+            val name = resolveFileName(uri) ?: "local_toolchain.tar.gz"
+            val result = container.toolchainManager.importLocalToolchainArchive(uri, name, componentType, versionLabel)
+            result.onSuccess { entity ->
+                emitMessage("Imported ${entity.componentName} (${entity.verificationStatus}).")
+                refreshAfterToolchainMutation()
+                refreshDiskCleanupPreview()
+            }.onFailure { err ->
+                emitMessage("Local toolchain import failed: ${err.message}")
             }
         }
     }
@@ -396,6 +590,7 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             container.toolchainManager.removeInstalledToolchain(tc)
             refreshAfterToolchainMutation()
+            refreshDiskCleanupPreview()
             emitMessage("Deleted ${tc.componentName} ${tc.componentVersion} and freed storage.")
         }
     }
@@ -404,6 +599,7 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val count = container.toolchainManager.removeAllInstalledToolchains()
             refreshAfterToolchainMutation()
+            refreshDiskCleanupPreview()
             emitMessage("Deleted $count installed toolchain(s) and cleared download cache.")
         }
     }
@@ -427,6 +623,9 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startApprovedBuild(plan: BuildPlan) {
         val scan = _activeScanReport.value ?: return
+        if (scan.projectHash.isNotBlank()) {
+            approveScriptHash(scan.projectHash)
+        }
         viewModelScope.launch {
             _errorReports.value = emptyList()
             _repairProposals.value = emptyList()
@@ -437,6 +636,7 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
             BuildExecutionService.stop(app)
 
             _selectedBuildId.value = buildEntity.buildId
+            refreshDiskCleanupPreview()
             if (buildEntity.buildStatus == "SUCCEEDED") {
                 val createdArtifacts = repo.getArtifactsForBuild(buildEntity.buildId)
                 createdArtifacts.firstOrNull()?.let { art ->
@@ -534,6 +734,7 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 _lastAppliedPatch.value = record
                 repo.getProject(scan.projectId)?.let { scanProjectInternal(it) }
+                refreshDiskCleanupPreview()
                 emitMessage("Applied approved patch to ${proposal.targetRelativePath}. Backup saved.")
             }.onFailure {
                 emitMessage("Patch failed: ${it.message}")
@@ -569,6 +770,7 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
 
                 val report = ApkValidator.validate(dest, app)
                 _inspectedApk.value = report
+                refreshDiskCleanupPreview()
                 emitMessage("Inspected ${report.fileName}: ${report.signatureStatus}")
             }.onFailure {
                 emitMessage("APK inspection failed: ${it.message}")
@@ -582,15 +784,27 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun deleteArtifact(artifact: ArtifactEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repo.deleteArtifactAndFile(artifact)
+            if (_inspectedApk.value?.filePath == artifact.artifactPath) {
+                _inspectedApk.value = null
+            }
+            refreshDiskCleanupPreview()
+            emitMessage("Deleted APK ${artifact.artifactName} from local retention.")
+        }
+    }
+
     fun createKeystore(fileName: String, alias: String, commonName: String, org: String, password: String) {
         viewModelScope.launch(Dispatchers.IO) {
+            val pwdChars = password.toCharArray()
             runCatching {
                 val info = container.signingManager.createPkcs12Keystore(
                     fileName = fileName,
                     alias = alias,
                     commonName = commonName,
                     organization = org,
-                    storePassword = password.toCharArray()
+                    storePassword = pwdChars
                 )
                 refreshKeystoreFiles()
                 _unlockedKeystores.value = (_unlockedKeystores.value + info).distinctBy { "${it.filePath}:${it.alias}" }
@@ -598,32 +812,37 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
             }.onFailure {
                 emitMessage("Keystore creation failed: ${it.message}")
             }
+            pwdChars.fill('\u0000')
         }
     }
 
     fun importKeystoreUri(uri: Uri, password: String) {
         viewModelScope.launch(Dispatchers.IO) {
+            val pwdChars = password.toCharArray()
             runCatching {
                 val name = resolveFileName(uri) ?: "imported_keystore.jks"
-                val infos = container.signingManager.importKeystoreFromUri(uri, name, password.toCharArray())
+                val infos = container.signingManager.importKeystoreFromUri(uri, name, pwdChars)
                 refreshKeystoreFiles()
                 _unlockedKeystores.value = (_unlockedKeystores.value + infos).distinctBy { "${it.filePath}:${it.alias}" }
                 emitMessage("Imported keystore with ${infos.size} alias(es).")
             }.onFailure {
                 emitMessage("Keystore import failed: ${it.message}")
             }
+            pwdChars.fill('\u0000')
         }
     }
 
     fun unlockKeystoreFile(file: File, password: String) {
         viewModelScope.launch(Dispatchers.IO) {
+            val pwdChars = password.toCharArray()
             runCatching {
-                val infos = container.signingManager.inspectKeystore(file, password.toCharArray())
+                val infos = container.signingManager.inspectKeystore(file, pwdChars)
                 _unlockedKeystores.value = (_unlockedKeystores.value + infos).distinctBy { "${it.filePath}:${it.alias}" }
                 emitMessage("Unlocked ${file.name} (${infos.size} alias).")
             }.onFailure {
                 emitMessage("Unlock failed: ${it.message}")
             }
+            pwdChars.fill('\u0000')
         }
     }
 
@@ -641,6 +860,54 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
                 emitMessage("Database backup exported cleanly.")
             }.onFailure {
                 emitMessage("Backup export failed: ${it.message}")
+            }
+        }
+    }
+
+    fun exportDiagnosticBundleToUri(destUri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val caps = _deviceCapabilities.value
+                    ?: container.environmentValidator.probeDeviceCapabilities(repo.getAllToolchains())
+                val root = JSONObject().apply {
+                    put("app", "MINAZ Universal APK Builder")
+                    put("telemetryOptIn", _optInTelemetry.value)
+                    put("deviceModel", caps.deviceModel)
+                    put("androidApiLevel", caps.androidApiLevel)
+                    put("primaryAbi", caps.primaryAbi)
+                    put("availableRamMb", caps.availableRamMb)
+                    put("freeStorageMb", caps.freeStorageMb)
+                    put("thermalStatus", caps.thermalStatus)
+                    put("selinuxBlocksDataDirExec", caps.selinuxBlocksDataDirExec)
+                    put("javaElfSummary", caps.javaElfSummary ?: "none")
+                    put("prootAvailable", caps.prootPath != null)
+                    put("installedToolchains", JSONArray().apply {
+                        repo.getAllToolchains().forEach { tc ->
+                            put(JSONObject().apply {
+                                put("id", tc.toolchainId)
+                                put("version", tc.componentVersion)
+                                put("status", tc.installationStatus)
+                                put("verification", tc.verificationStatus)
+                            })
+                        }
+                    })
+                    val latestBuild = _selectedBuildId.value?.let { repo.getBuild(it) }
+                    if (latestBuild != null) {
+                        put("selectedBuild", JSONObject().apply {
+                            put("status", latestBuild.buildStatus)
+                            put("variant", latestBuild.buildVariant)
+                            put("exitCode", latestBuild.exitCode)
+                            put("errorSummary", SecretRedactor.redact(latestBuild.errorSummary.orEmpty()))
+                        })
+                    }
+                }
+                val payload = SecretRedactor.redact(root.toString(2))
+                app.contentResolver.openOutputStream(destUri)?.use { out ->
+                    out.write(payload.toByteArray(Charsets.UTF_8))
+                } ?: throw IllegalStateException("Unable to open destination URI.")
+                emitMessage("Redacted local diagnostic bundle exported.")
+            }.onFailure {
+                emitMessage("Diagnostic export failed: ${it.message}")
             }
         }
     }
@@ -713,11 +980,12 @@ class MinazViewModel(application: Application) : AndroidViewModel(application) {
                 dlCache.deleteRecursively()
             }
             app.cacheDir.listFiles()?.forEach { file ->
-                if (file.name.startsWith("import_stage_") || file.name.startsWith("git_")) {
+                if (file.name.startsWith("import_stage_") || file.name.startsWith("git_") || file.name.startsWith("folder_stage_")) {
                     file.walkTopDown().filter { it.isFile }.forEach { freedBytes += it.length() }
                     file.deleteRecursively()
                 }
             }
+            refreshDiskCleanupPreview()
             emitMessage("Cleared ${freedBytes / 1024} KB from download & import cache.")
         }
     }

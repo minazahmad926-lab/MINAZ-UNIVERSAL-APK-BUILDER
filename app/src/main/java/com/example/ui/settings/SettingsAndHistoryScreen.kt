@@ -15,6 +15,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -27,6 +28,7 @@ import com.example.ui.components.KeyValueRow
 import com.example.ui.components.MinazCard
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusBadge
+import com.example.viewmodel.DiskCleanupPreview
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -38,19 +40,25 @@ fun SettingsAndHistoryScreen(
     onSetThemeMode: (String) -> Unit,
     onBackupDatabase: () -> Unit,
     onClearDownloadCache: () -> Unit,
-    onSelectBuild: (BuildEntity) -> Unit
+    onSelectBuild: (BuildEntity) -> Unit,
+    diskCleanupPreview: DiskCleanupPreview? = null,
+    optInTelemetry: Boolean = false,
+    onSetOptInTelemetry: (Boolean) -> Unit = {},
+    onExportDiagnostics: () -> Unit = {}
 ) {
     val dateFmt = SimpleDateFormat("MMM dd, HH:mm:ss", Locale.US)
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("settings_list"),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
             SectionHeader(
                 title = "Settings & Build History",
-                subtitle = "Appearance, Room database backup, and persistent build audit logs"
+                subtitle = "Appearance, storage cleanup preview, opt-in diagnostics, and persistent build history"
             )
         }
 
@@ -69,6 +77,26 @@ fun SettingsAndHistoryScreen(
                     }
                 }
                 Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Diagnostic Telemetry (Opt-In Only)", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Include redacted build timings & device metadata in local diagnostic bundles.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = optInTelemetry,
+                        onCheckedChange = onSetOptInTelemetry,
+                        modifier = Modifier.testTag("telemetry_optin_switch")
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
                 Button(
                     onClick = onBackupDatabase,
                     modifier = Modifier
@@ -77,6 +105,16 @@ fun SettingsAndHistoryScreen(
                         .testTag("backup_db_button")
                 ) {
                     Text("Backup Room Database via SAF")
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onExportDiagnostics,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("export_diagnostics_button")
+                ) {
+                    Text("Export Redacted Diagnostic Bundle")
                 }
                 Spacer(Modifier.height(8.dp))
                 OutlinedButton(
@@ -91,19 +129,33 @@ fun SettingsAndHistoryScreen(
             }
         }
 
-        item {
-            MinazCard {
-                Text("Runtime & Security Guarantees", style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(6.dp))
-                KeyValueRow("Build Mode", "Real ProcessBuilder + Pre-flight Validator")
-                KeyValueRow("Archive Guard", "Zip Slip & Zip Bomb Protection Active")
-                KeyValueRow("Credential Encryption", "AndroidKeyStore AES-256-GCM")
-                KeyValueRow("AI Error Analysis", "Firebase AI Logic (Read-only Advisory)")
+        if (diskCleanupPreview != null) {
+            item {
+                MinazCard {
+                    Text("Disk Usage & Cleanup Preview (${diskCleanupPreview.totalMb} MB)", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(6.dp))
+                    KeyValueRow("Workspaces", "${diskCleanupPreview.workspacesMb} MB")
+                    KeyValueRow("Installed Toolchains", "${diskCleanupPreview.toolchainsMb} MB")
+                    KeyValueRow("Saved APKs", "${diskCleanupPreview.apksMb} MB")
+                    KeyValueRow("Download & Stage Cache", "${diskCleanupPreview.downloadCacheMb} MB")
+                    KeyValueRow("Rollback Backups", "${diskCleanupPreview.backupsMb} MB")
+                }
             }
         }
 
         item {
-            SectionHeader(title = "Build History (${builds.size})")
+            MinazCard {
+                Text("Runtime & Security Guarantees", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(6.dp))
+                KeyValueRow("Build Mode", "Serialized ProcessBuilder + Hard Timeout + Tree Kill")
+                KeyValueRow("Archive Guard", "Zip Slip, Tar Symlink, & Compression Ratio Protection")
+                KeyValueRow("Credential Encryption", "AndroidKeyStore AES-256-GCM + CharArray Zero-Wipe")
+                KeyValueRow("AI Error Analysis", "Firebase AI Logic (Read-only Advisory w/ Line Citations)")
+            }
+        }
+
+        item {
+            SectionHeader(title = "Build History & Comparisons (${builds.size})")
         }
 
         if (builds.isEmpty()) {
@@ -118,6 +170,7 @@ fun SettingsAndHistoryScreen(
             }
         } else {
             items(builds, key = { it.buildId }) { build ->
+                val durationSec = build.endTime?.let { ((it - build.startTime) / 1000L).coerceAtLeast(0L) }
                 MinazCard(
                     modifier = Modifier
                         .clickable { onSelectBuild(build) }
@@ -131,7 +184,7 @@ fun SettingsAndHistoryScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("${build.buildAdapter} (${build.buildVariant})", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "${dateFmt.format(Date(build.startTime))} • Exit: ${build.exitCode ?: "N/A"}",
+                                "${dateFmt.format(Date(build.startTime))} • Duration: ${durationSec?.let { "${it}s" } ?: "Running"} • Exit: ${build.exitCode ?: "N/A"}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

@@ -67,7 +67,9 @@ fun ProjectsScreen(
     var pendingDelete by remember { mutableStateOf<ProjectEntity?>(null) }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("projects_list"),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -175,6 +177,9 @@ fun ProjectsScreen(
                     if (scanReport.ndkVersion != null || scanReport.cmakeVersion != null) {
                         KeyValueRow("NDK / CMake", "${scanReport.ndkVersion ?: "n/a"} / ${scanReport.cmakeVersion ?: "n/a"}")
                     }
+                    if (scanReport.projectHash.isNotBlank()) {
+                        KeyValueRow("Project Fingerprint", scanReport.projectHash.take(16) + "...")
+                    }
                     Spacer(Modifier.height(10.dp))
                     Text("Detected Build Variants", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(6.dp))
@@ -215,6 +220,72 @@ fun ProjectsScreen(
                             Icon(Icons.Default.Build, contentDescription = null)
                             Spacer(Modifier.width(6.dp))
                             Text("Build APK")
+                        }
+                    }
+                }
+            }
+
+            scanReport.capabilityAssessment?.let { cap ->
+                item {
+                    MinazCard(
+                        borderColor = if (cap.canBuildOnDevice) MaterialTheme.colorScheme.tertiary
+                        else MaterialTheme.colorScheme.error
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Project Capability Matrix", style = MaterialTheme.typography.titleLarge)
+                            StatusBadge(
+                                label = cap.adapterStatus,
+                                containerColor = if (cap.canBuildOnDevice) MaterialTheme.colorScheme.tertiaryContainer
+                                else MaterialTheme.colorScheme.errorContainer,
+                                contentColor = if (cap.canBuildOnDevice) MaterialTheme.colorScheme.onTertiaryContainer
+                                else MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(cap.tier.label, style = MaterialTheme.typography.labelLarge)
+                        Spacer(Modifier.height(4.dp))
+                        Text(cap.reason, style = MaterialTheme.typography.bodySmall)
+                        if (cap.requiredExternalDesktopSteps.isNotEmpty()) {
+                            Spacer(Modifier.height(8.dp))
+                            Text("Required Desktop / External Steps:", style = MaterialTheme.typography.labelLarge)
+                            cap.requiredExternalDesktopSteps.forEach { step ->
+                                Text("• $step", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+
+            scanReport.intelligence?.let { intel ->
+                item {
+                    MinazCard {
+                        Text("Project Intelligence & SBOM", style = MaterialTheme.typography.titleLarge)
+                        Spacer(Modifier.height(6.dp))
+                        KeyValueRow("Version Catalog Libs", "${intel.versionCatalogLibraries.size}")
+                        KeyValueRow("Convention Plugins", intel.conventionPlugins.joinToString().ifBlank { "None" })
+                        KeyValueRow("SBOM Dependencies", "${intel.sbomDependencies.size}")
+                        KeyValueRow("Discovered Tasks", intel.availableGradleTasks.take(5).joinToString().ifBlank { "Standard" })
+                        if (intel.duplicateResources.isNotEmpty()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "Duplicate Resource Warning (${intel.duplicateResources.size}): ${intel.duplicateResources.take(4).joinToString()}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        if (intel.sbomDependencies.isNotEmpty()) {
+                            Spacer(Modifier.height(6.dp))
+                            intel.sbomDependencies.take(6).forEach { dep ->
+                                Text(
+                                    "• ${dep.coordinate} [${dep.licenseHint}]",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
                 }

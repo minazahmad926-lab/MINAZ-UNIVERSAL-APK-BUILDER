@@ -1,10 +1,14 @@
 package com.example.feature.projectscan
 
 import com.example.core.domain.BuildSystem
+import com.example.core.domain.ProjectIntelligenceSummary
 import com.example.core.domain.ProjectScanReport
 import com.example.core.domain.ProjectType
+import com.example.core.domain.SbomDependencyEntry
 import com.example.core.domain.ScannedModule
 import com.example.core.security.BuildScriptRiskAnalyzer
+import com.example.core.security.ZipSecurity
+import com.example.engine.BuildAdapterRegistry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -13,7 +17,8 @@ import java.util.Properties
 
 /**
  * Pure read-only static analyzer for Android Gradle, Flutter, React Native, NDK/CMake, and Unity projects.
- * Never modifies project source files.
+ * Extracts modules, version catalogs, convention plugins, flavors/variants, SBOM license hints,
+ * duplicate resource files, and deterministic project SHA-256 hash. Never modifies project files.
  */
 class ProjectScanner {
 
@@ -24,7 +29,7 @@ class ProjectScanner {
 
             if (!rootDir.exists() || !rootDir.isDirectory) {
                 errors += "Project root directory does not exist: ${rootDir.absolutePath}"
-                return@withContext ProjectScanReport(
+                val emptyReport = ProjectScanReport(
                     projectId = projectId,
                     projectName = projectName,
                     projectRoot = rootDir.absolutePath,
@@ -57,19 +62,31 @@ class ProjectScanner {
                     securityReport = BuildScriptRiskAnalyzer.analyze(rootDir),
                     scannedAt = System.currentTimeMillis()
                 )
+                return@withContext emptyReport.copy(
+                    capabilityAssessment = BuildAdapterRegistry.assessCapability(emptyReport)
+                )
             }
 
             var fileCount = 0
             var totalBytes = 0L
             val languages = linkedSetOf<String>()
             var hasXmlLayouts = false
+            val resNamePaths = mutableMapOf<String, MutableList<String>>()
+            val scriptDigestBuilder = StringBuilder()
 
             rootDir.walkTopDown()
                 .onEnter { dir -> dir.name !in setOf(".git", ".gradle", "build", "node_modules", ".dart_tool") }
                 .filter { it.isFile }
+                .sortedBy { it.relativeTo(rootDir).path }
                 .forEach { file ->
                     fileCount++
                     totalBytes += file.length()
+                    val relPath = file.relativeTo(rootDir).path
+                    if (file.name.endsWith(".gradle") || file.name.endsWith(".gradle.kts") ||
+                        file.name == "gradle-wrapper.properties" || file.name == "libs.versions.toml"
+                    ) {
+                        scriptDigestBuilder.append(relPath).append(':').append(ZipSecurity.sha256(file)).append('\n')
+                    }
                     when (file.extension.lowercase()) {
                         "kt", "kts" -> languages += "Kotlin"
                         "java" -> languages += "Java"
@@ -77,11 +94,21 @@ class ProjectScanner {
                         "dart" -> languages += "Dart"
                         "js", "jsx", "ts", "tsx" -> languages += "JavaScript/TypeScript"
                         "cs" -> languages += "C#"
-                        "xml" -> if (file.parentFile?.name?.startsWith("layout") == true) {
-                            hasXmlLayouts = true
+                        "xml", "png", "jpg", "jpeg", "webp" -> {
+                            val parentName = file.parentFile?.name.orEmpty()
+                            if (file.extension.equals("xml", ignoreCase = true) && parentName.startsWith("layout")) {
+                                hasXmlLayouts = true
+                            }
+                            if (relPath.contains("/res/") && !parentName.startsWith("values")) {
+                                val resKey = "$parentName/${file.name}"
+                                resNamePaths.getOrPut(resKey) { mutableListOf() }.add(relPath)
+                            }
                         }
                     }
                 }
+
+            val duplicateResources = resNamePaths.filter { it.value.size > 1 }
+                .map { (resKey, paths) -> "$resKey (${paths.size} copies: ${paths.take(2).joinToString()})" }
 
             val settingsFile = listOf("settings.gradle.kts", "settings.gradle")
                 .map { File(rootDir, it) }.firstOrNull { it.isFile }
@@ -94,12 +121,14 @@ class ProjectScanner {
             val unityVersionFile = File(rootDir, "ProjectSettings/ProjectVersion.txt")
             val rootCmakeFile = File(rootDir, "CMakeLists.txt")
 
-            val catalogVersions = parseVersionCatalog(versionCatalogFile)
+            val catalog = parseVersionCatalogFull(versionCatalogFile)
+            val catalogVersions = catalog.versions
             val gradleVersion = parseGradleWrapperVersion(wrapperPropsFile)
             if (wrapperPropsFile.isFile && gradleVersion == null) {
                 warnings += "gradle-wrapper.properties found, but distributionUrl could not be parsed."
             }
 
+            val conventionPlugins = detectConventionPlugins(rootDir)
             val modulePaths = parseIncludedModules(settingsFile, rootDir)
             val scannedModules = mutableListOf<ScannedModule>()
 
@@ -118,6 +147,7 @@ class ProjectScanner {
             val signingConfigs = linkedSetOf<String>()
 
             allPlugins += extractPlugins(rootText)
+            allPlugins += catalog.plugins
 
             val candidateModuleDirs = if (modulePaths.isNotEmpty()) {
                 modulePaths
@@ -193,6 +223,9 @@ class ProjectScanner {
                 )
             }
 
+            // Include TOML library coordinates in dependency inventory
+            allDependencies += catalog.libraries
+
             // Flutter detection
             var flutterConstraint: String? = null
             if (pubspecFile.isFile) {
@@ -219,10 +252,10 @@ class ProjectScanner {
                     .find(safeRead(rootCmakeFile))?.groupValues?.getOrNull(1)
             }
 
-            // Confidence-based multi-technology detection
             val detectedTypes = mutableListOf<ProjectType>()
             val hasAndroidDir = File(rootDir, "android").isDirectory
-            val hasGradleRoot = settingsFile != null || rootBuildFile != null || File(rootDir, "android/settings.gradle").isFile || File(rootDir, "android/settings.gradle.kts").isFile
+            val hasGradleRoot = settingsFile != null || rootBuildFile != null ||
+                File(rootDir, "android/settings.gradle").isFile || File(rootDir, "android/settings.gradle.kts").isFile
 
             if (pubspecFile.isFile && hasAndroidDir) detectedTypes += ProjectType.FLUTTER
             if (hasReactNativeDep && hasAndroidDir) detectedTypes += ProjectType.REACT_NATIVE
@@ -261,9 +294,28 @@ class ProjectScanner {
             }
 
             val variants = buildVariantsList(scannedModules)
-            val securityReport = BuildScriptRiskAnalyzer.analyze(rootDir)
+            val appMod = scannedModules.firstOrNull { it.isApplicationModule }?.gradlePath ?: ":app"
+            val discoveredTasks = if (buildSystem == BuildSystem.GRADLE) {
+                variants.flatMap { v ->
+                    listOf("$appMod:assemble$v", "$appMod:lint$v", "$appMod:test${v}UnitTest")
+                } + "$appMod:dependencies"
+            } else {
+                emptyList()
+            }
 
-            ProjectScanReport(
+            val sbom = allDependencies.map { coord ->
+                SbomDependencyEntry(
+                    coordinate = coord,
+                    licenseHint = inferLicenseHint(coord)
+                )
+            }
+
+            val securityReport = BuildScriptRiskAnalyzer.analyze(rootDir)
+            val projectHash = ZipSecurity.sha256String(
+                scriptDigestBuilder.toString().ifBlank { "$projectName|$fileCount|$totalBytes" }
+            )
+
+            val initialReport = ProjectScanReport(
                 projectId = projectId,
                 projectName = projectName,
                 projectRoot = rootDir.absolutePath,
@@ -294,9 +346,94 @@ class ProjectScanner {
                 warnings = warnings,
                 errors = errors,
                 securityReport = securityReport,
-                scannedAt = System.currentTimeMillis()
+                scannedAt = System.currentTimeMillis(),
+                projectHash = projectHash,
+                intelligence = ProjectIntelligenceSummary(
+                    conventionPlugins = conventionPlugins,
+                    versionCatalogLibraries = catalog.libraries,
+                    sbomDependencies = sbom,
+                    duplicateResources = duplicateResources,
+                    availableGradleTasks = discoveredTasks
+                )
             )
+            initialReport.copy(capabilityAssessment = BuildAdapterRegistry.assessCapability(initialReport))
         }
+
+    private data class ParsedCatalog(
+        val versions: Map<String, String>,
+        val libraries: List<String>,
+        val plugins: List<String>
+    )
+
+    private fun parseVersionCatalogFull(file: File): ParsedCatalog {
+        if (!file.isFile) return ParsedCatalog(emptyMap(), emptyList(), emptyList())
+        val versions = mutableMapOf<String, String>()
+        val libraries = mutableListOf<String>()
+        val plugins = mutableListOf<String>()
+        var section = ""
+        safeRead(file).lines().forEach { raw ->
+            val line = raw.trim()
+            if (line.startsWith("[")) {
+                section = line
+                return@forEach
+            }
+            if (line.isBlank() || line.startsWith("#") || "=" !in line) return@forEach
+            val key = line.substringBefore("=").trim()
+            val value = line.substringAfter("=").trim()
+            when (section) {
+                "[versions]" -> {
+                    val clean = value.removeSurrounding("\"").removeSurrounding("'")
+                    if (key.isNotBlank() && clean.isNotBlank()) versions[key] = clean
+                }
+                "[libraries]" -> {
+                    val moduleAttr = Regex("""module\s*=\s*["']([^"']+)["']""").find(value)?.groupValues?.getOrNull(1)
+                    val groupAttr = Regex("""group\s*=\s*["']([^"']+)["']""").find(value)?.groupValues?.getOrNull(1)
+                    val nameAttr = Regex("""name\s*=\s*["']([^"']+)["']""").find(value)?.groupValues?.getOrNull(1)
+                    val coordBase = moduleAttr ?: if (groupAttr != null && nameAttr != null) "$groupAttr:$nameAttr" else groupAttr
+                    val verRef = Regex("""version\.ref\s*=\s*["']([^"']+)["']""").find(value)?.groupValues?.getOrNull(1)
+                    val directVer = Regex("""version\s*=\s*["']([^"']+)["']""").find(value)?.groupValues?.getOrNull(1)
+                    val resolvedVer = verRef?.let { versions[it] } ?: directVer
+                    val label = when {
+                        coordBase != null && resolvedVer != null -> "$coordBase:$resolvedVer"
+                        coordBase != null -> coordBase
+                        else -> key
+                    }
+                    libraries += label
+                }
+                "[plugins]" -> {
+                    val id = Regex("""id\s*=\s*["']([^"']+)["']""").find(value)?.groupValues?.getOrNull(1)
+                    if (id != null) plugins += id else plugins += key
+                }
+            }
+        }
+        return ParsedCatalog(versions, libraries, plugins)
+    }
+
+    private fun detectConventionPlugins(rootDir: File): List<String> {
+        val found = mutableListOf<String>()
+        listOf("build-logic", "buildSrc").forEach { dirName ->
+            val dir = File(rootDir, dirName)
+            if (dir.isDirectory) {
+                dir.walkTopDown()
+                    .maxDepth(4)
+                    .filter { it.isFile && (it.name.endsWith(".convention.gradle.kts") || it.name.endsWith("Plugin.kt")) }
+                    .forEach { found += it.relativeTo(rootDir).path }
+                if (found.isEmpty()) found += "$dirName/"
+            }
+        }
+        return found
+    }
+
+    private fun inferLicenseHint(coord: String): String {
+        val l = coord.lowercase()
+        return when {
+            "androidx." in l || "com.google." in l || "org.jetbrains.kotlin" in l ||
+                "com.squareup." in l || "io.ktor" in l || "com.android." in l -> "Apache-2.0"
+            "org.junit" in l || "junit:" in l -> "EPL-2.0 / EPL-1.0"
+            "org.robolectric" in l || "com.facebook." in l -> "MIT"
+            else -> "Verify Upstream POM"
+        }
+    }
 
     private fun parseGradleWrapperVersion(file: File): String? {
         if (!file.isFile) return null
@@ -304,25 +441,6 @@ class ProjectScanner {
         runCatching { file.inputStream().use { props.load(it) } }.getOrElse { return null }
         val distUrl = props.getProperty("distributionUrl") ?: return null
         return Regex("""gradle-([0-9]+(?:\.[0-9]+)+)""").find(distUrl)?.groupValues?.getOrNull(1)
-    }
-
-    private fun parseVersionCatalog(file: File): Map<String, String> {
-        if (!file.isFile) return emptyMap()
-        val versions = mutableMapOf<String, String>()
-        var inVersions = false
-        safeRead(file).lines().forEach { raw ->
-            val line = raw.trim()
-            if (line.startsWith("[")) {
-                inVersions = line == "[versions]"
-                return@forEach
-            }
-            if (inVersions && "=" in line && !line.startsWith("#")) {
-                val key = line.substringBefore("=").trim()
-                val value = line.substringAfter("=").trim().removeSurrounding("\"").removeSurrounding("'")
-                if (key.isNotBlank() && value.isNotBlank()) versions[key] = value
-            }
-        }
-        return versions
     }
 
     private fun parseIncludedModules(settingsFile: File?, rootDir: File): List<Pair<String, File>> {

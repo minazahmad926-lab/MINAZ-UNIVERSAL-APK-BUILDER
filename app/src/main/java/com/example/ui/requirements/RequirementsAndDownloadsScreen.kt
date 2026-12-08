@@ -67,7 +67,9 @@ fun RequirementsAndDownloadsScreen(
     onRemoveToolchain: (ToolchainEntity) -> Unit,
     onRemoveAllToolchains: () -> Unit = {},
     onRefreshProbe: () -> Unit,
-    getToolchainDiskSizeBytes: (ToolchainEntity) -> Long = { 0L }
+    getToolchainDiskSizeBytes: (ToolchainEntity) -> Long = { 0L },
+    onImportLocalJdk: () -> Unit = {},
+    onVerifyIntegrity: () -> Unit = {}
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
     var pendingApprovalItem by remember { mutableStateOf<ToolchainManifestItem?>(null) }
@@ -292,11 +294,40 @@ fun RequirementsAndDownloadsScreen(
                             Spacer(Modifier.height(8.dp))
                             KeyValueRow("RAM (Avail / Total)", "${capabilities.availableRamMb} MB / ${capabilities.totalRamMb} MB")
                             KeyValueRow("Free Internal Storage", "${capabilities.freeStorageMb} MB")
+                            KeyValueRow("Thermal Status", capabilities.thermalStatus)
                             KeyValueRow("Executable Java", capabilities.executableJavaPath ?: "None detected")
+                            if (capabilities.javaElfSummary != null) {
+                                KeyValueRow("ELF Probe", capabilities.javaElfSummary)
+                            }
                             KeyValueRow("Executable Gradle", capabilities.executableGradlePath ?: "None detected")
+                            KeyValueRow("Proot Sysroot", capabilities.prootPath ?: "Not installed")
                             capabilities.notes.forEach { note ->
                                 Spacer(Modifier.height(4.dp))
                                 Text("• $note", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = onImportLocalJdk,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("import_local_jdk_button")
+                                ) {
+                                    Text("Import Local Bionic JDK")
+                                }
+                                OutlinedButton(
+                                    onClick = onVerifyIntegrity,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("verify_toolchain_integrity_button")
+                                ) {
+                                    Text("Verify Integrity")
+                                }
                             }
                         }
                     }
@@ -305,7 +336,7 @@ fun RequirementsAndDownloadsScreen(
                 item {
                     SectionHeader(
                         title = "Verified Toolchain Catalog",
-                        subtitle = "HTTPS + SHA-256 verified downloads require explicit approval"
+                        subtitle = "HTTPS + fail-closed SHA-256 + manifest seal verified downloads"
                     )
                 }
                 items(manifestItems, key = { it.id }) { item ->

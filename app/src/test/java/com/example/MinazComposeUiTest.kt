@@ -1,11 +1,15 @@
 package com.example
 
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextReplacement
 import com.example.ai.AiAnalysisUiState
+import com.example.core.database.ArtifactEntity
 import com.example.core.database.BuildLogEntity
 import com.example.core.database.ProjectEntity
 import com.example.core.database.ToolchainEntity
@@ -13,6 +17,8 @@ import com.example.core.domain.BuildPlan
 import com.example.core.domain.BuildRequirementsReport
 import com.example.core.domain.BuildState
 import com.example.core.domain.BuildSystem
+import com.example.core.domain.ProjectCapabilityAssessment
+import com.example.core.domain.ProjectCapabilityTier
 import com.example.core.domain.ProjectScanReport
 import com.example.core.domain.ProjectType
 import com.example.core.domain.RequirementItem
@@ -20,6 +26,7 @@ import com.example.core.domain.RequirementStatus
 import com.example.core.domain.ToolchainManifestItem
 import com.example.core.security.ScriptSecurityReport
 import com.example.engine.LiveBuildStatus
+import com.example.feature.projectimport.GitRefType
 import com.example.ui.artifacts.ApkLibraryAndSigningScreen
 import com.example.ui.console.BuildConsoleScreen
 import com.example.ui.dashboard.DashboardScreen
@@ -27,6 +34,7 @@ import com.example.ui.projects.ProjectsScreen
 import com.example.ui.requirements.RequirementsAndDownloadsScreen
 import com.example.ui.settings.SettingsAndHistoryScreen
 import com.example.ui.theme.MinazTheme
+import com.example.viewmodel.DiskCleanupPreview
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -77,7 +85,46 @@ class MinazComposeUiTest {
     }
 
     @Test
-    fun `projects screen displays scan report and closes read-only file preview dialog`() {
+    fun `dashboard git dialog selects tag ref type`() {
+        var capturedRefType: GitRefType? = null
+        var capturedRef: String? = null
+        composeTestRule.setContent {
+            MinazTheme(darkTheme = true) {
+                DashboardScreen(
+                    projects = emptyList(),
+                    builds = emptyList(),
+                    capabilities = null,
+                    onImportZip = {},
+                    onImportFolder = {},
+                    onImportGit = { _, _ -> },
+                    onImportGitWithRef = { _, ref, type ->
+                        capturedRef = ref
+                        capturedRefType = type
+                    },
+                    onCreateProject = { _, _, _, _ -> },
+                    onOpenProject = {},
+                    onNavigateToolchains = {},
+                    onNavigateApks = {},
+                    onNavigateHistory = {},
+                    onNavigateSettings = {}
+                )
+            }
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("git_import_button").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("git_ref_tag").performClick()
+        composeTestRule.onNodeWithTag("git_url_input").performTextReplacement("https://github.com/owner/repo")
+        composeTestRule.onNodeWithTag("confirm_git_import_button").performClick()
+        composeTestRule.waitForIdle()
+
+        assertEquals(GitRefType.TAG, capturedRefType)
+        assertEquals("v1.0.0", capturedRef)
+    }
+
+    @Test
+    fun `projects screen displays scan report capability matrix and closes read-only file preview dialog`() {
         val project = ProjectEntity(
             projectId = "p-ui",
             projectName = "DemoApp",
@@ -120,7 +167,14 @@ class MinazComposeUiTest {
             warnings = emptyList(),
             errors = emptyList(),
             securityReport = ScriptSecurityReport(emptyList(), emptyList(), emptyList(), false),
-            scannedAt = 100L
+            scannedAt = 100L,
+            projectHash = "abcdef1234567890abcdef",
+            capabilityAssessment = ProjectCapabilityAssessment(
+                tier = ProjectCapabilityTier.ON_DEVICE_BUILDABLE,
+                canBuildOnDevice = true,
+                adapterStatus = "ON_DEVICE_READY",
+                reason = "Standard Gradle Android project."
+            )
         )
         var closedDialog = false
         composeTestRule.setContent {
@@ -143,15 +197,18 @@ class MinazComposeUiTest {
         }
 
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithText("Scan Report: DemoApp").assertIsDisplayed()
         composeTestRule.onNodeWithText("rootProject.name = \"DemoApp\"").assertIsDisplayed()
         composeTestRule.onNodeWithText("Close").performClick()
         composeTestRule.waitForIdle()
         assertTrue(closedDialog)
+        composeTestRule.onNodeWithTag("projects_list").performScrollToNode(hasText("Scan Report: DemoApp"))
+        composeTestRule.onNodeWithText("Scan Report: DemoApp").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("projects_list").performScrollToNode(hasText("Project Capability Matrix"))
+        composeTestRule.onNodeWithText("Project Capability Matrix").assertIsDisplayed()
     }
 
     @Test
-    fun `build console export logs button invokes callback`() {
+    fun `build console filters logs and export logs button invokes callback`() {
         var exportedLogs = false
         val plan = BuildPlan(
             planId = "plan-1",
@@ -177,7 +234,10 @@ class MinazComposeUiTest {
                     scanReport = null,
                     buildPlan = plan,
                     liveStatus = LiveBuildStatus(state = BuildState.FAILED),
-                    logs = listOf(BuildLogEntity(1L, "b-1", "INFO", "Task failed", 1L)),
+                    logs = listOf(
+                        BuildLogEntity(1L, "b-1", "INFO", "Configuring project", 1L),
+                        BuildLogEntity(2L, "b-1", "ERROR", "Task failed with OOM", 2L)
+                    ),
                     errorReports = emptyList(),
                     proposals = emptyList(),
                     lastAppliedPatch = null,
@@ -193,18 +253,36 @@ class MinazComposeUiTest {
             }
         }
         composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("log_filter_error").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("1/2 redacted log line(s)").assertIsDisplayed()
         composeTestRule.onNodeWithTag("export_logs_button").performClick()
         composeTestRule.waitForIdle()
         assertTrue(exportedLogs)
     }
 
     @Test
-    fun `apk library build again button invokes callback`() {
+    fun `apk library build again and delete artifact buttons invoke callbacks`() {
         var builtAgain = false
+        var deletedId: String? = null
+        val artifact = ArtifactEntity(
+            artifactId = "art-1",
+            buildId = "b-1",
+            artifactName = "app-debug.apk",
+            artifactPath = "/tmp/app-debug.apk",
+            artifactType = "APK",
+            packageName = "com.example.demo",
+            versionName = "1.0",
+            versionCode = 1L,
+            artifactSize = 20480L,
+            sha256 = "abc",
+            signatureStatus = "VERIFIED_V2_V3",
+            createdAt = 100L
+        )
         composeTestRule.setContent {
             MinazTheme(darkTheme = true) {
                 ApkLibraryAndSigningScreen(
-                    artifacts = emptyList(),
+                    artifacts = listOf(artifact),
                     inspectedApk = null,
                     keystoreFiles = emptyList(),
                     unlockedKeystores = emptyList(),
@@ -217,19 +295,24 @@ class MinazComposeUiTest {
                     onCreateKeystore = { _, _, _, _, _ -> },
                     onPickKeystoreToImport = {},
                     onUnlockKeystore = { _, _ -> },
-                    onBuildAgain = { builtAgain = true }
+                    onBuildAgain = { builtAgain = true },
+                    onDeleteArtifact = { deletedId = it.artifactId }
                 )
             }
         }
         composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("delete_apk_art-1").performClick()
         composeTestRule.onNodeWithTag("build_again_button").performClick()
         composeTestRule.waitForIdle()
+        assertEquals("art-1", deletedId)
         assertTrue(builtAgain)
     }
 
     @Test
-    fun `settings screen clear cache button invokes callback`() {
+    fun `settings screen shows disk preview telemetry switch and diagnostic export`() {
         var clearedCache = false
+        var exportedDiagnostics = false
+        var telemetryToggled: Boolean? = null
         composeTestRule.setContent {
             MinazTheme(darkTheme = true) {
                 SettingsAndHistoryScreen(
@@ -238,13 +321,23 @@ class MinazComposeUiTest {
                     onSetThemeMode = {},
                     onBackupDatabase = {},
                     onClearDownloadCache = { clearedCache = true },
-                    onSelectBuild = {}
+                    onSelectBuild = {},
+                    diskCleanupPreview = DiskCleanupPreview(12, 240, 20, 4, 2),
+                    optInTelemetry = false,
+                    onSetOptInTelemetry = { telemetryToggled = it },
+                    onExportDiagnostics = { exportedDiagnostics = true }
                 )
             }
         }
         composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("telemetry_optin_switch").performClick()
+        composeTestRule.onNodeWithTag("export_diagnostics_button").performClick()
         composeTestRule.onNodeWithTag("clear_cache_button").performClick()
+        composeTestRule.onNodeWithTag("settings_list").performScrollToNode(hasText("Disk Usage & Cleanup Preview (278 MB)"))
+        composeTestRule.onNodeWithText("Disk Usage & Cleanup Preview (278 MB)").assertIsDisplayed()
         composeTestRule.waitForIdle()
+        assertEquals(true, telemetryToggled)
+        assertTrue(exportedDiagnostics)
         assertTrue(clearedCache)
     }
 

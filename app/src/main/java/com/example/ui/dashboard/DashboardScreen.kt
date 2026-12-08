@@ -21,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.AddCircle
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.CreateNewFolder
@@ -32,7 +33,10 @@ import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -61,6 +65,8 @@ import com.example.R
 import com.example.core.database.BuildEntity
 import com.example.core.database.ProjectEntity
 import com.example.core.domain.DeviceRuntimeCapabilities
+import com.example.feature.projectimport.ActiveImportProgress
+import com.example.feature.projectimport.GitRefType
 import com.example.ui.components.MinazCard
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusBadge
@@ -73,6 +79,9 @@ fun DashboardScreen(
     onImportZip: () -> Unit,
     onImportFolder: () -> Unit,
     onImportGit: (String, String) -> Unit,
+    onImportGitWithRef: (String, String, GitRefType) -> Unit = { u, r, _ -> onImportGit(u, r) },
+    activeImportProgress: ActiveImportProgress? = null,
+    onCancelImport: () -> Unit = {},
     onCreateProject: (String, String, Boolean, Int) -> Unit,
     onOpenProject: (ProjectEntity) -> Unit,
     onNavigateToolchains: () -> Unit,
@@ -88,6 +97,34 @@ fun DashboardScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        if (activeImportProgress != null) {
+            item {
+                MinazCard(borderColor = MaterialTheme.colorScheme.primary) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(activeImportProgress.operation, style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "${activeImportProgress.processedFiles} file(s) • ${activeImportProgress.processedBytes / 1024} KB",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(
+                            onClick = onCancelImport,
+                            modifier = Modifier.minimumInteractiveComponentSize().testTag("cancel_import_button")
+                        ) {
+                            Icon(Icons.Default.Cancel, contentDescription = "Cancel import")
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
+        }
         item {
             Box(
                 modifier = Modifier
@@ -399,9 +436,9 @@ fun DashboardScreen(
     if (showGitDialog) {
         GitImportDialog(
             onDismiss = { showGitDialog = false },
-            onConfirm = { url, branch ->
+            onConfirm = { url, ref, refType ->
                 showGitDialog = false
-                onImportGit(url, branch)
+                onImportGitWithRef(url, ref, refType)
             }
         )
     }
@@ -560,10 +597,11 @@ private fun NewProjectDialog(
 @Composable
 private fun GitImportDialog(
     onDismiss: () -> Unit,
-    onConfirm: (String, String) -> Unit
+    onConfirm: (String, String, GitRefType) -> Unit
 ) {
     var url by remember { mutableStateOf("https://github.com/") }
-    var branch by remember { mutableStateOf("main") }
+    var ref by remember { mutableStateOf("main") }
+    var refType by remember { mutableStateOf(GitRefType.BRANCH) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -582,10 +620,33 @@ private fun GitImportDialog(
                     singleLine = true,
                     modifier = Modifier.testTag("git_url_input")
                 )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    GitRefType.entries.forEach { type ->
+                        FilterChip(
+                            selected = refType == type,
+                            onClick = {
+                                refType = type
+                                if (type == GitRefType.TAG && ref == "main") ref = "v1.0.0"
+                                if (type == GitRefType.COMMIT && ref == "main") ref = ""
+                                if (type == GitRefType.BRANCH && ref.isBlank()) ref = "main"
+                            },
+                            label = { Text(type.label) },
+                            modifier = Modifier.testTag("git_ref_${type.name.lowercase()}")
+                        )
+                    }
+                }
                 OutlinedTextField(
-                    value = branch,
-                    onValueChange = { branch = it },
-                    label = { Text("Branch") },
+                    value = ref,
+                    onValueChange = { ref = it },
+                    label = {
+                        Text(
+                            when (refType) {
+                                GitRefType.BRANCH -> "Branch Name"
+                                GitRefType.TAG -> "Tag Name"
+                                GitRefType.COMMIT -> "Commit SHA"
+                            }
+                        )
+                    },
                     singleLine = true,
                     modifier = Modifier.testTag("git_branch_input")
                 )
@@ -593,8 +654,8 @@ private fun GitImportDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(url, branch) },
-                enabled = url.startsWith("https://") && url.length > 10,
+                onClick = { onConfirm(url, ref, refType) },
+                enabled = url.startsWith("https://") && url.length > 10 && ref.isNotBlank(),
                 modifier = Modifier.testTag("confirm_git_import_button")
             ) {
                 Text("Fetch & Scan")

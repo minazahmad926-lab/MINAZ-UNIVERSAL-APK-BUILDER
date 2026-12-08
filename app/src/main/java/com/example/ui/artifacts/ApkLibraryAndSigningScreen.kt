@@ -67,7 +67,8 @@ fun ApkLibraryAndSigningScreen(
     onCreateKeystore: (String, String, String, String, String) -> Unit,
     onPickKeystoreToImport: (String) -> Unit,
     onUnlockKeystore: (File, String) -> Unit,
-    onBuildAgain: () -> Unit
+    onBuildAgain: () -> Unit,
+    onDeleteArtifact: (ArtifactEntity) -> Unit = {}
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
     var showCreateKeystore by remember { mutableStateOf(false) }
@@ -141,9 +142,39 @@ fun ApkLibraryAndSigningScreen(
                             KeyValueRow("Package Name", inspectedApk.packageName)
                             KeyValueRow("Version", "${inspectedApk.versionName} (${inspectedApk.versionCode})")
                             KeyValueRow("Min / Target SDK", "${inspectedApk.minSdk ?: "?"} / ${inspectedApk.targetSdk ?: "?"}")
+                            KeyValueRow("ABIs", inspectedApk.supportedAbis.joinToString().ifBlank { "Universal (DEX/noarch)" })
                             KeyValueRow("File Size", "${inspectedApk.fileSizeBytes / 1024} KB")
-                            KeyValueRow("Manifest & DEX", "Manifest=${inspectedApk.hasAndroidManifest}, classes.dex=${inspectedApk.hasClassesDex}")
+                            KeyValueRow("Crypto Verify", if (inspectedApk.cryptographicSignatureVerified) "Cryptographically Verified" else "Unverified / Unsigned")
                             KeyValueRow("Signer", inspectedApk.signerSummary)
+                            inspectedApk.certSha256Fingerprint?.let { certFp ->
+                                KeyValueRow("Cert SHA-256", certFp.take(29) + "...")
+                            }
+                            if (inspectedApk.installCompatibilityNote.isNotBlank()) {
+                                KeyValueRow("Install Compat", inspectedApk.installCompatibilityNote)
+                            }
+                            if (!inspectedApk.packageCollisionWarning.isNullOrBlank()) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "Collision Check: ${inspectedApk.packageCollisionWarning}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                            }
+                            if (inspectedApk.apkSizeBreakdown.isNotEmpty()) {
+                                Spacer(Modifier.height(6.dp))
+                                Text("APK Size Breakdown", style = MaterialTheme.typography.labelLarge)
+                                inspectedApk.apkSizeBreakdown.forEach { (bucket, bytes) ->
+                                    KeyValueRow(bucket, "${bytes / 1024} KB")
+                                }
+                            }
+                            if (inspectedApk.duplicateResourceEntries.isNotEmpty()) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "Duplicate ZIP res entries (${inspectedApk.duplicateResourceEntries.size}): ${inspectedApk.duplicateResourceEntries.take(3).joinToString()}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                            }
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
                                     "SHA-256: ${inspectedApk.sha256.take(24)}...",
@@ -236,13 +267,21 @@ fun ApkLibraryAndSigningScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(art.artifactName, style = MaterialTheme.typography.titleMedium)
                                     Text(
-                                        "${art.packageName} v${art.versionName} (${art.versionCode}) • ${art.artifactSize / 1024} KB",
+                                        "${art.packageName} v${art.versionName} (${art.versionCode}) • ${art.artifactSize / 1024} KB • ${art.signatureStatus}",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                OutlinedButton(onClick = { onInspectArtifact(art) }) {
-                                    Text("Details")
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    OutlinedButton(onClick = { onInspectArtifact(art) }) {
+                                        Text("Details")
+                                    }
+                                    OutlinedButton(
+                                        onClick = { onDeleteArtifact(art) },
+                                        modifier = Modifier.testTag("delete_apk_${art.artifactId}")
+                                    ) {
+                                        Text("Delete")
+                                    }
                                 }
                             }
                         }
