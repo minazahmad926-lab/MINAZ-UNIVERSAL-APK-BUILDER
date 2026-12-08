@@ -1,4 +1,4 @@
-image: eclipse-temurin:17-jdk
+image: eclipse-temurin:21-jdk
 
 variables:
   ANDROID_HOME: "$CI_PROJECT_DIR/.android-sdk"

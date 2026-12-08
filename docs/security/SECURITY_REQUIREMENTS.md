@@ -1,35 +1,26 @@
 # Security Requirements & Threat Model — MINAZ Universal APK Builder
 
 ## 1. Archive & Workspace Isolation
-- **Zip Slip Prevention**: Every `ZipEntry` extracted from imported `.zip` archives or downloaded toolchain archives must resolve `File(destDir, entry.name).canonicalPath` and verify it begins with `destDir.canonicalPath + File.separator`. Any traversal (`../`, absolute path, or symlink escape) immediately aborts extraction.
-- **Overwrite Protection**: Importing into an existing project directory requires explicit user confirmation; user source files are never silently overwritten.
-- **Read-Only Scanning**: `ProjectScanner` opens files read-only and never modifies project files during analysis.
+- **Zip Slip & Tar Traversal/Symlink Prevention**: `ZipSecurity.safeExtract` and `TarSecurity.safeExtractTarGz` enforce strict relative path checking (`..`, leading `/`, null bytes, escaping symlinks/hardlinks), canonical path containment (`canonicalRoot + File.separator`), entry-count caps, total uncompressed byte limits, and compression-ratio Zip Bomb limits.
+- **Duplicate Overwrite Protection**: `ProjectImporter` computes directory SHA-256 fingerprints, detects duplicate project names or identical fingerprints, requires explicit user confirmation before overwriting, and creates a backup copy in `backups/` before replacement.
+- **Read-Only Scanning**: `ProjectScanner` opens project files read-only and computes a deterministic `projectHash` across build scripts and wrapper configuration.
 
-## 2. Toolchain Download Integrity & Repository Trust
-- **HTTPS Only**: Toolchain downloads and Git fetches require `https://` URLs. Plaintext `http://` URLs are rejected or flagged with critical security warnings.
-- **Cryptographic Checksums**: Every downloaded toolchain archive is verified against its expected SHA-256 digest before extraction or registration in Room. Failed checksums delete the staged file and never overwrite existing installed toolchains.
-- **Explicit User Approval**: No toolchain download or installation starts without explicit user confirmation in the Download Approval UI showing source URL, license, checksum, size, and destination path.
+## 2. Toolchain Download Integrity, Manifest Seals & ELF Validation
+- **HTTPS Only & Canonical Seals**: `ToolchainCompatibilityResolver` enforces `https://` endpoints and computes canonical SHA-256 seals (`verifyManifestSeal`) over ID, type, version, URL, and checksum reference.
+- **Fail-Closed Verification**: `ToolchainManager` rejects entries without verifiable SHA-256 digests (direct 64-hex, official `.sha256` sidecars, Adoptium v3 JSON metadata, or Google `repository2-3.xml`), verifies downloaded/imported archives before extraction, checks `PT_INTERP` via `ElfInspector` (flagging `glibc` vs. Android `Bionic`), and uses `installWithRollback` so failed swaps restore the prior working toolchain.
+- **Explicit User Approval**: Single and batch toolchain downloads require explicit user confirmation in the Download Approval UI.
 
-## 3. Untrusted Build Script Risk Analysis
-- Gradle, CMake, and custom scripts can execute arbitrary code at configuration/build time.
-- Before requesting Build Approval, `BuildScriptRiskAnalyzer` scans build scripts for:
-  - Plaintext `http://` Maven/plugin repositories
-  - Unverified third-party/custom Maven repositories
-  - Dynamic remote script application (`apply from: "http..."`)
-  - Shell/process invocations (`exec {`, `ProcessBuilder`, `Runtime.getRuntime().exec`)
-  - Hardcoded credentials or keystore passwords in build scripts
-- Any findings are surfaced in a mandatory **Build Approval & Security Gate** dialog. Executing a Gradle project on Android is NOT claimed to be sandboxed.
+## 3. Untrusted Build Script Risk Analysis & Script Hash Approval
+- Before execution, `BuildScriptRiskAnalyzer` flags insecure `http://` repositories, third-party custom repositories, remote script inclusions (`apply from: "http..."`), shell/process execution, and hardcoded signing credentials.
+- Script approvals are bound to the scanned `projectHash` in persistent settings so modified scripts prompt re-approval.
 
 ## 4. Keystore & Signing Credential Protection
-- Keystore passwords and key alias passwords are NEVER stored in plaintext in Room, SharedPreferences, logs, or UI state dumps.
-- Passwords are encrypted at rest using **AndroidKeyStore** (`AES/GCM/NoPadding`) via `SecureCredentialStore`.
-- Release APKs are NEVER silently signed with an auto-generated debug key without explicit user selection and consent.
+- `SigningManager` accepts `CharArray` passwords and zeroes sensitive arrays in-place (`fill('\u0000')`) inside `finally` blocks after PKCS12 creation, loading, or inspection.
+- Stored passwords are encrypted at rest via `SecureCredentialStore` backed by **AndroidKeyStore** (`AES/GCM/NoPadding`), and `backup_rules.xml` / `data_extraction_rules.xml` exclude `keystores/`, `workspaces/`, Room DB, and encrypted preference files from cloud backups.
 
 ## 5. AI Safety & Untrusted Output Policy
-- Firebase AI Logic (`gemini-4-hydrogen` + `gemini-3.5-flash-lite` fallback) is strictly read-only advisory for error log analysis and patch suggestions.
-- AI output is treated as **untrusted**.
-- AI cannot execute commands, download tools, or modify project files directly.
-- Every AI-suggested patch must pass through: Diff Preview → Risk Assessment → Explicit User Approval → Pre-Patch File Backup → Atomic Write → Revalidation.
+- Firebase AI Logic (`gemini-4-hydrogen` + `gemini-3.5-flash-lite` fallback) runs read-only advisory analysis after deterministic `BuildErrorClassifier` passes, returning `citedLines` and `confidencePercent` alongside patch diffs.
+- AI output is treated as untrusted: it cannot run commands, download tools, or modify files automatically; every patch requires diff review, approval, `.bak` backup, and supports rollback via `SafePatchManager`.
 
 ## 6. Log & Telemetry Privacy
-- Secret redaction filters strip bearer tokens, keystore passwords, API keys, and signing storePass/keyPass arguments from `BuildLogEntity` and exported diagnostics.
+- `SecretRedactor` strips bearer tokens, keystore/key passwords, API keys, and sensitive CLI flags from `BuildLogEntity`, UI logs, and diagnostic exports. Telemetry is strictly opt-in and local-bundle exportable.
