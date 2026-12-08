@@ -118,7 +118,7 @@ object ApkValidator {
                     context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, flags)
                 }
                 if (info != null) {
-                    pkgName = info.packageName ?: pkgName
+                    pkgName = info.packageName.ifBlank { pkgName }
                     verName = info.versionName ?: verName
                     verCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else {
                         @Suppress("DEPRECATION")

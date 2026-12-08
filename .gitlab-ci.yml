@@ -2,6 +2,7 @@ image: eclipse-temurin:17-jdk
 
 variables:
   ANDROID_HOME: "$CI_PROJECT_DIR/.android-sdk"
+  ANDROID_SDK_ROOT: "$CI_PROJECT_DIR/.android-sdk"
   GRADLE_USER_HOME: "$CI_PROJECT_DIR/.gradle-cache"
   CMDLINE_TOOLS_URL: "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
 
@@ -26,8 +27,8 @@ build_apk:
         rm -f /tmp/cmdline-tools.zip
       fi
     - export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
-    - yes | sdkmanager --licenses >/dev/null || true
-    - sdkmanager "platform-tools" "build-tools;36.0.0" "platforms;android-36"
+    - yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+    - sdkmanager --sdk_root="$ANDROID_HOME" "platform-tools" "build-tools;36.0.0" "platforms;android-36" "platforms;android-36.1"
     - |
       if [ -f debug.keystore.base64 ] && [ ! -f debug.keystore ]; then
         base64 -d debug.keystore.base64 > debug.keystore

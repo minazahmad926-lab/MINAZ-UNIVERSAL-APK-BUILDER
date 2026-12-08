@@ -153,8 +153,9 @@ class EnvironmentValidator(private val context: Context) {
         )
 
         // 6. Real Executable Runtime Probe (JDK + Gradle + SELinux W^X)
-        val hasExecJava = capabilities.executableJavaPath != null
-        val canExecBinary = hasExecJava && isBinaryActuallyExecutable(capabilities.executableJavaPath!!)
+        val execJava = capabilities.executableJavaPath
+        val hasExecJava = execJava != null
+        val canExecBinary = execJava != null && isBinaryActuallyExecutable(execJava)
         checks += ValidationCheckResult(
             name = "On-Device JVM / Process Execution Probe",
             passed = canExecBinary,
