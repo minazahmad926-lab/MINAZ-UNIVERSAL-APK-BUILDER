@@ -4,41 +4,62 @@ variables:
   ANDROID_HOME: "$CI_PROJECT_DIR/.android-sdk"
   ANDROID_SDK_ROOT: "$CI_PROJECT_DIR/.android-sdk"
   GRADLE_USER_HOME: "$CI_PROJECT_DIR/.gradle-cache"
+  GRADLE_OPTS: "-Dorg.gradle.daemon=false -Xmx2048m"
   CMDLINE_TOOLS_URL: "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
 
 stages:
   - build
+  - test
 
-build_apk:
-  stage: build
+.android_setup: &android_setup
   cache:
-    key: "$CI_COMMIT_REF_SLUG-android"
+    key: "android-sdk-gradle-v2"
     paths:
       - .gradle-cache/
       - .android-sdk/
   before_script:
     - apt-get update -qq && apt-get install -y -qq wget unzip >/dev/null
     - |
-      if [ ! -d "$ANDROID_HOME/cmdline-tools/latest" ]; then
-        mkdir -p "$ANDROID_HOME/cmdline-tools"
+      if [ ! -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+        rm -rf "$ANDROID_HOME/cmdline-tools" /tmp/cmdline-tools-extract
+        mkdir -p "$ANDROID_HOME/cmdline-tools" /tmp/cmdline-tools-extract
         wget -q "$CMDLINE_TOOLS_URL" -O /tmp/cmdline-tools.zip
-        unzip -q /tmp/cmdline-tools.zip -d "$ANDROID_HOME/cmdline-tools"
-        mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
-        rm -f /tmp/cmdline-tools.zip
+        unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools-extract
+        mv /tmp/cmdline-tools-extract/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
+        rm -rf /tmp/cmdline-tools.zip /tmp/cmdline-tools-extract
       fi
     - export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
-    - yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+    - |
+      set +o pipefail
+      yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+      set -o pipefail
     - sdkmanager --sdk_root="$ANDROID_HOME" "platform-tools" "build-tools;36.0.0" "platforms;android-36" "platforms;android-36.1"
     - |
       if [ -f debug.keystore.base64 ] && [ ! -f debug.keystore ]; then
-        base64 -d debug.keystore.base64 > debug.keystore
+        tr -d '\r\n' < debug.keystore.base64 | base64 -d > debug.keystore
       fi
-    - chmod +x gradlew
+    - sed -i 's/\r$//' gradlew && chmod +x gradlew
+
+build_apk:
+  stage: build
+  <<: *android_setup
   script:
-    - ./gradlew :app:lintDebug :app:testDebugUnitTest assembleDebug --no-daemon --max-workers=2 -Dorg.gradle.jvmargs="-Xmx2560m -Dfile.encoding=UTF-8" --stacktrace
+    - ./gradlew assembleDebug --no-daemon --no-parallel --no-configuration-cache --max-workers=1 -Dorg.gradle.jvmargs="-Xmx2048m -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8" --stacktrace
   artifacts:
     name: "minaz-builder-debug-apk"
-    when: on_success
+    when: always
     expire_in: 30 days
     paths:
       - app/build/outputs/apk/debug/app-debug.apk
+
+test_and_lint:
+  stage: test
+  <<: *android_setup
+  script:
+    - ./gradlew :app:testDebugUnitTest :app:lintDebug --no-daemon --no-parallel --no-configuration-cache --max-workers=1 -Dorg.gradle.jvmargs="-Xmx2048m -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8" --stacktrace
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - app/build/reports/tests/
+      - app/build/reports/lint-results-debug.html
